@@ -381,6 +381,12 @@ class TestReviewRoomFlaskRoutes(unittest.TestCase):
                                   base_url="http://127.0.0.1:5000")
                 self.assertEqual(clr.status_code, 200)
                 self.assertEqual(clr.get_json()["cache"]["total_bytes"], 0)
+
+                # 5. 私房分支下官方检查更新与一键更新安全短路
+                chk = client.post("/update/check", data={"token": tok}, base_url="http://127.0.0.1:5000")
+                self.assertEqual(chk.status_code, 302)
+                dl = client.post("/update/download", data={"token": tok}, base_url="http://127.0.0.1:5000")
+                self.assertEqual(dl.status_code, 302)
             finally:
                 os.environ.pop("EVO_REVIEW_CACHE_DIR", None)
 

@@ -25,7 +25,7 @@ jobs:
           node-version: "24"
 
       - name: Install minimal runtime dependencies
-        run: python -m pip install --upgrade pip flask
+        run: python -m pip install --upgrade pip flask pillow psutil cryptography
 
       - name: Run Review Room Python & Flask Range tests on Windows NTFS
         run: python tests/test_review_room.py
