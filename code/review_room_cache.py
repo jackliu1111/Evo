@@ -470,7 +470,7 @@ class ReviewRoomCache:
                     self._clip_locks.pop(key, None)
         return {"room_id": rid, "freed_bytes": freed, "errors": errors}
 
-    def prune_orphans(self, active_room_ids: tuple[str, ...] | set[str] = ()) -> dict:
+    def prune_orphans(self, active_room_ids: tuple[str, ...] | set[str] = (), *, force: bool = False) -> dict:
         active = {sanitize_id(r, "room_id") for r in active_room_ids if SAFE_ID_RE.fullmatch(str(r or ""))}
         freed_total = 0
         removed_rooms: list[str] = []
@@ -485,10 +485,11 @@ class ReviewRoomCache:
             if entry.name in active:
                 continue
             if entry.is_dir():
-                with self._lock:
-                    busy = any(r == entry.name and c > 0 for (r, _), c in self._readers.items())
-                if busy:
-                    continue
+                if not force:
+                    with self._lock:
+                        busy = any(r == entry.name and c > 0 for (r, _), c in self._readers.items())
+                    if busy:
+                        continue
                 freed, errs = _rmtree_retry(entry, delays=self._retry_delays)
                 freed_total += freed
                 if not errs:
@@ -505,8 +506,8 @@ class ReviewRoomCache:
                     errors.append(str(entry))
         return {"freed_bytes": freed_total, "removed_rooms": removed_rooms, "errors": errors}
 
-    def clear_all(self, exclude_rooms: tuple[str, ...] | set[str] = ()) -> dict:
-        return self.prune_orphans(active_room_ids=exclude_rooms)
+    def clear_all(self, exclude_rooms: tuple[str, ...] | set[str] = (), *, force: bool = False) -> dict:
+        return self.prune_orphans(active_room_ids=exclude_rooms, force=force)
 
     def stats(self) -> dict:
         total = 0

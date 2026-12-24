@@ -376,11 +376,14 @@ class TestReviewRoomFlaskRoutes(unittest.TestCase):
                 self.assertIn("X-Evo-Range-Ms", r206.headers)
                 r206.close()
 
-                # 4. 一键清缓存成功释放全部空间
-                clr = client.post("/review-room/api/cache/clear", data={"token": tok, "force": "1"},
+                # 4. 验证读流结束后读计数已归零，且普通（非 force）一键清缓存即可释放全部空间
+                self.assertFalse(svc.cache._is_reading("RoomFlaskTest001", "clipRange"))
+                clr = client.post("/review-room/api/cache/clear", data={"token": tok},
                                   base_url="http://127.0.0.1:5000")
                 self.assertEqual(clr.status_code, 200)
-                self.assertEqual(clr.get_json()["cache"]["total_bytes"], 0)
+                body = clr.get_json()
+                self.assertEqual(body["cleared"]["errors"], [], msg=str(body))
+                self.assertEqual(body["cache"]["total_bytes"], 0, msg=str(body))
 
                 # 5. 私房分支下官方检查更新与一键更新安全短路
                 chk = client.post("/update/check", data={"token": tok}, base_url="http://127.0.0.1:5000")

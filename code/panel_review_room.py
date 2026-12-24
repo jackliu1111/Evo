@@ -273,10 +273,42 @@ def api_leave():
 @bp.post("/review-room/api/cache/clear")
 def api_cache_clear():
     svc = get_service()
+    force = request.form.get("force") == "1"
     active_room = (svc.state_view().get("session") or {}).get("room")
-    exclude = (active_room,) if active_room and request.form.get("force") != "1" else ()
-    result = svc.cache.clear_all(exclude_rooms=exclude)
+    exclude = (active_room,) if active_room and not force else ()
+    result = svc.cache.clear_all(exclude_rooms=exclude, force=force)
     return jsonify(ok=True, cleared=result, cache=svc.cache.stats())
+
+
+class _ReleaseStream:
+    """包装 WSGI 响应流，确保无论通过迭代结束、close() 还是 GC 回收都只释放一次读计数。"""
+
+    def __init__(self, inner, on_release):
+        self._inner = inner
+        self._on_release = on_release
+        self._released = False
+
+    def _release(self):
+        if not self._released:
+            self._released = True
+            self._on_release()
+
+    def __iter__(self):
+        try:
+            yield from self._inner
+        finally:
+            self.close()
+
+    def close(self):
+        try:
+            close_fn = getattr(self._inner, "close", None)
+            if callable(close_fn):
+                close_fn()
+        finally:
+            self._release()
+
+    def __del__(self):
+        self._release()
 
 
 @bp.get("/review-room/media/<room_id>/<clip_id>")
@@ -301,7 +333,16 @@ def media(room_id: str, clip_id: str):
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         resp.headers["X-Evo-Range-Ms"] = f"{elapsed_ms:.2f}"
         if is_cached:
-            resp.call_on_close(lambda: svc.cache.release_reader(rid, cid))
+            released = False
+
+            def release_once():
+                nonlocal released
+                if not released:
+                    released = True
+                    svc.cache.release_reader(rid, cid)
+
+            resp.response = _ReleaseStream(resp.response, release_once)
+            resp.call_on_close(release_once)
         return resp
     except Exception:
         if is_cached:
