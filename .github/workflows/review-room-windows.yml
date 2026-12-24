@@ -14,6 +14,9 @@ jobs:
     name: Windows Review Room, Evo Regression & Hygiene Tests
     runs-on: windows-latest
     timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - name: Checkout branch
         uses: actions/checkout@v4
