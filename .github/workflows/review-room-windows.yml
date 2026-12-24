@@ -1,0 +1,37 @@
+name: Review Room Windows CI
+
+on:
+  push:
+    branches:
+      - feat/review-room
+  workflow_dispatch:
+
+jobs:
+  windows-review-room:
+    name: Windows NTFS cache, Range & transfer tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install minimal runtime dependencies
+        run: python -m pip install --upgrade pip flask
+
+      - name: Run Review Room Python & Flask Range tests on Windows NTFS
+        run: python tests/test_review_room.py
+
+      - name: Run Invitation parser JS tests
+        run: node --test tests/test_review_room_invitation.mjs
+
+      - name: Compile check all modified Python modules
+        run: python -m py_compile code/review_room_cache.py code/review_room_client.py code/panel_review_room.py code/panel_app.py code/panel_common.py code/panel_update.py code/evo_app.py

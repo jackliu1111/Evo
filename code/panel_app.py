@@ -52,6 +52,7 @@ import panel_game_accounts
 import panel_packs
 import panel_promo
 import panel_recordings
+import panel_review_room
 import panel_seasons
 import panel_matches
 import panel_messages
@@ -81,7 +82,7 @@ from ui_calibration import state as ui_cal_state
 
 # 面板文件的类型写死：Flask 按 Windows 注册表判断文件类型，有的软件会把 .css 改成 text/plain，
 # WebView2 和浏览器就不用这个样式表，面板只剩一堆没排好的文字
-for _type, _ext in (("text/css", ".css"), ("text/javascript", ".js"), ("font/woff2", ".woff2"),
+for _type, _ext in (("text/css", ".css"), ("text/javascript", ".js"), ("text/javascript", ".mjs"), ("font/woff2", ".woff2"),
                     ("image/webp", ".webp"), ("image/png", ".png"), ("image/jpeg", ".jpg")):
     mimetypes.add_type(_type, _ext)
 
@@ -121,6 +122,7 @@ app.register_blueprint(panel_promo.bp)  # 赞助位：侧边栏小卡、总览�
 app.register_blueprint(panel_esports.bp)  # "电竞"页面：赛事列表，从这里进看直播页（panel_esports.py）
 app.register_blueprint(panel_feedback.bp)  # "反馈"页面：反馈版，玩家发反馈、顶、举报（panel_feedback.py）
 app.register_blueprint(panel_recordings.bp)  # "录像"页面：整局录像的列表和播放（panel_recordings.py；内测中）
+app.register_blueprint(panel_review_room.bp)  # "复盘"页面：私房多人复盘房与录像盘缓存（panel_review_room.py）
 app.register_blueprint(panel_tools.bp)  # "工具"页面：一页卡片，点进各个小工具（第一个是启动项；panel_tools.py）
 app.register_blueprint(panel_ui_calibration.bp)
 app.register_blueprint(panel_ui_calibration.api)
@@ -252,10 +254,11 @@ def christmas_until():
 
 @app.context_processor
 def template_globals():
-    offer = update_check.available()
+    private_no_update = bool(panel_review_room.PRIVATE_DISABLE_OFFICIAL_UPDATES)
+    offer = None if private_no_update else update_check.available()
     # 找到了以前的战绩（old_data.py）：比别的提问都先问，别的等它回答了再问（改用以后 Evo 重新打开，读的是那份里的设置）
     ask_old = old_data.offer()
-    ask_update = not ask_old and app_settings.get("update_auto") is None
+    ask_update = False if private_no_update else (not ask_old and app_settings.get("update_auto") is None)
     ask_start = not ask_old and not ask_update and ask_autostart()
     ask_desk = not ask_old and not ask_update and not ask_start and installed.ask_desktop()
     ask_stats = (not ask_old and not ask_update and not ask_start and not ask_desk

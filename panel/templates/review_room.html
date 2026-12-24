@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% block title %}复盘房 · Evo{% endblock %}
+
+{% block content %}
+<div class="rr-page" id="rrApp"
+     data-evo-token="{{ token }}"
+     data-build-tag="{{ private_build_tag }}"
+     data-server-url="{{ server_url }}"
+     data-nickname="{{ nickname }}">
+  <section class="card">
+    <div class="rr-topbar">
+      <div class="rr-title-group">
+        <h2>多人复盘房</h2>
+        <span class="rr-badge num">私房分支 {{ private_build_tag }} · 中转直连 · 无 OPFS</span>
+      </div>
+      <div class="rr-cache-bar">
+        <span id="rrCacheText">录像盘缓存：统计中…</span>
+        <button type="button" class="btn" id="rrClearCacheBtn">清理缓存</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="rr-notice" id="rrNotice" hidden role="status"></div>
+
+  <section class="card" id="rrEntrySection">
+    <div class="rr-entry-grid">
+      <form class="rr-form" id="rrConfigForm">
+        <h3>服务配置与缓存</h3>
+        <label class="rr-field">
+          <span>复盘房服务端地址（支持 https:// 或本机 http://127.0.0.1）</span>
+          <input type="text" id="rrServerUrl" value="{{ server_url }}" placeholder="例如：https://review.example.com" autocomplete="off">
+        </label>
+        <label class="rr-field">
+          <span>你的昵称</span>
+          <input type="text" id="rrNickname" value="{{ nickname }}" placeholder="输入队内昵称" maxlength="32" autocomplete="off">
+        </label>
+        <label class="rr-field">
+          <span>录像盘缓存上限（GB，超出自动 LRU 淘汰）</span>
+          <input type="number" id="rrCacheLimit" value="{{ cache_limit_gb }}" min="0.5" max="64" step="0.5">
+        </label>
+        <div class="rr-actions">
+          <button type="submit" class="btn">保存配置</button>
+          <span class="note" id="rrCacheRootNote"></span>
+        </div>
+      </form>
+
+      <div class="rr-form">
+        <h3>创建或加入复盘房</h3>
+        <label class="rr-field">
+          <span>粘贴邀请信息（自动拆分链接、房间号和口令，兼容 /review/ 与单行粘贴）</span>
+          <input type="text" id="rrInviteInput" placeholder="粘贴整条邀请链接与房间口令" autocomplete="off">
+        </label>
+        <label class="rr-field">
+          <span>房间口令（加入时必填）</span>
+          <input type="text" id="rrJoinPass" placeholder="8 位房间口令" maxlength="16" autocomplete="off">
+        </label>
+        <label class="rr-field" id="rrCreateKeyWrap" hidden>
+          <span>建房密钥（仅创建房间需要）</span>
+          <input type="password" id="rrCreateKey" placeholder="输入服务端建房密钥" autocomplete="off">
+        </label>
+        <div class="rr-actions">
+          <button type="button" class="btn btn-primary" id="rrJoinBtn">加入房间</button>
+          <button type="button" class="btn" id="rrCreateBtn">创建房间</button>
+        </div>
+        <p class="note">默认关闭 P2P，所有上传与下载由 Evo 后台线程直连中转并落在录像盘，不占用 C 盘浏览器缓存。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="rrRoomSection" hidden>
+    <div class="rr-room-head">
+      <div>
+        <strong id="rrRoomLabel">房间</strong>
+        <span class="note" id="rrConnStatus">未连接</span>
+      </div>
+      <div class="rr-members" id="rrMembers"></div>
+      <div class="rr-actions">
+        <button type="button" class="btn" id="rrCopyInviteBtn">复制邀请信息</button>
+        <button type="button" class="btn btn-primary" id="rrPickUploadBtn">上传本地视频</button>
+        <button type="button" class="btn btn-danger" id="rrLeaveBtn">离开并清缓存</button>
+      </div>
+    </div>
+
+    <div class="rr-workspace">
+      <div>
+        <div class="rr-stage" id="rrStage">
+          <div class="rr-empty-stage" id="rrEmptyStage">
+            <strong id="rrEmptyTitle">等待选择或缓存片段</strong>
+            <span id="rrEmptyHint">点击右上角「上传本地视频」，或等待队友上传片段。</span>
+          </div>
+          <video id="rrPlayer" playsinline preload="auto" hidden></video>
+          <canvas id="brushCanvas" aria-hidden="true"></canvas>
+          <canvas id="laserCanvas" aria-hidden="true"></canvas>
+        </div>
+
+        <div class="rr-controls" id="rrControls">
+          <div class="rr-seek-row">
+            <button type="button" class="btn" id="rrPlayToggle">播放</button>
+            <input type="range" id="rrSeek" min="0" max="1000" value="0" step="1" aria-label="播放进度">
+            <span class="rr-time" id="rrTimeLabel">0:00 / 0:00</span>
+          </div>
+          <div class="rr-tool-row">
+            <div class="rr-actions">
+              <button type="button" class="btn" id="rrStepBack">-1 帧</button>
+              <button type="button" class="btn" id="rrStepFwd">+1 帧</button>
+              <select id="rrRate" aria-label="播放倍速">
+                <option value="0.25">0.25x</option>
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2x</option>
+              </select>
+              <label class="note">音量 <input type="range" id="rrVolume" min="0" max="1" step="0.05" value="1" style="width:72px"></label>
+            </div>
+            <div class="rr-actions">
+              <button type="button" class="btn" id="brushToggle">画笔</button>
+              <button type="button" class="btn" id="brushUndo" hidden>撤销</button>
+              <button type="button" class="btn" id="brushClear" hidden>清空</button>
+              <button type="button" class="btn" id="laserToggle">激光笔</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <aside class="rr-form">
+        <div class="rr-topbar">
+          <h3>复盘清单 <span class="num muted" id="rrClipCount">0</span></h3>
+        </div>
+        <ul class="rr-clips-list" id="rrClipList"></ul>
+        <h4>本地传输日志</h4>
+        <ul class="rr-log-list" id="rrLogList"></ul>
+      </aside>
+    </div>
+  </section>
+
+  <dialog class="dialog" id="clearDialog">
+    <p>确定清空当前片段上的全部画笔标注？</p>
+    <div class="rr-actions">
+      <button type="button" class="btn" data-close>取消</button>
+      <button type="button" class="btn btn-danger" id="confirmClear">清空</button>
+    </div>
+  </dialog>
+</div>
+
+<script type="module" src="{{ url_for('static', filename='review-room/review-room-app.mjs', v=asset_tag) }}"></script>
+{% endblock %}

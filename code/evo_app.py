@@ -1357,8 +1357,11 @@ def main():
                 panel.open(window=not args.no_window)  # 先弹出窗口，其余低优后台检查随后并行启动
             if shutdown.stopping.is_set():
                 return
-            start_update_checker(log, icon.notify, stop_update_checker,  # 用户同意了才联网检查新版本
-                                 UPDATE_FIRST_DELAY_BACKGROUND if args.background else UPDATE_FIRST_DELAY)
+            import panel_review_room
+
+            if not panel_review_room.PRIVATE_DISABLE_OFFICIAL_UPDATES:
+                start_update_checker(log, icon.notify, stop_update_checker,  # 用户同意了才联网检查新版本
+                                     UPDATE_FIRST_DELAY_BACKGROUND if args.background else UPDATE_FIRST_DELAY)
             start_notice_checker(log, icon.notify, stop_update_checker,  # 公告：和检查新版本共用一个开关
                                  lambda: game_running(recorder.game_names),
                                  NOTICE_FIRST_DELAY_BACKGROUND if args.background else NOTICE_FIRST_DELAY)

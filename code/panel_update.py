@@ -10,6 +10,7 @@ import app_settings
 import mirrorchyan
 import notice_center
 import notice_check
+import panel_review_room
 import storage
 import update_check
 import updater
@@ -69,6 +70,9 @@ def notice_center_closed():
 @bp.post("/update/check")
 def check_update():
     """设置页的"检查更新"按钮：现在就查一次（最多等几秒），结果显示在页面顶部。"""
+    if panel_review_room.PRIVATE_DISABLE_OFFICIAL_UPDATES:
+        flash("当前为私房复盘分支，已关闭官方自动更新以防覆盖复盘功能。", "ok")
+        return redirect(url_for("settings.page"))
     result = update_check.check()
     if not result["ok"]:
         flash(f"没查到版本信息：{result['error']}。稍后再试一次。", "error")
@@ -98,6 +102,9 @@ def dismiss_update():
 def download_update():
     """"立即更新"（和下载失败后的"重试"）：在后台下载新版本，页面上显示进度（updater.start_download）。
     channel=global：国内渠道没下成，玩家点了"这次改用国际渠道下载"（只这一次，不改设置）。"""
+    if panel_review_room.PRIVATE_DISABLE_OFFICIAL_UPDATES:
+        flash("当前为私房复盘分支，已禁用官方一键更新以防覆盖复盘功能。", "error")
+        return back_to_page()
     channel = "global" if request.form.get("channel") == "global" else None
     try:
         updater.start_download(update_check.known_newer(), channel)
