@@ -61,6 +61,7 @@ function initReviewRoomApp(root) {
   let bgUnloadTimer = null;
   let bgMetricsTimer = null;
   let bgUnloaded = false;
+  let gameForeground = false; // 后端 /review-room/api/state 报告：Apex 正是前台窗口
   let bgResumeStartedAt = null;
   let bgPendingMemoryBefore = null;
 
@@ -601,6 +602,10 @@ function initReviewRoomApp(root) {
         renderCacheStats(next.cache);
         renderAutoCut(next.autocut);
         renderLogs(next.events);
+        if (typeof next.game_foreground === "boolean") {
+          gameForeground = next.game_foreground;
+          evaluateBackgroundState();
+        }
         if (typeof next.bg_unload === "boolean") {
           bgUnloadEnabled = next.bg_unload;
           const el = byId("rrBgUnloadToggle");
@@ -1022,15 +1027,22 @@ function initReviewRoomApp(root) {
     }
   }, {signal: pageAbort.signal});
 
+  // 只在「页面真被藏起来」或「Apex 真在前台」时才卸载视频；
+  // 第二屏点 Discord、弹出系统文件选择框等窗口失焦（blur）都不算，绝不能卸载还看得见的视频。
+  function shouldBackgroundUnload() {
+    return document.hidden || gameForeground;
+  }
+
   function scheduleBackgroundUnload() {
     if (!isPageAlive() || !bgUnloadEnabled || !session || bgUnloaded || !currentSrcClip) return;
-    clearTimeout(bgUnloadTimer);
+    if (bgUnloadTimer) return; // 防抖计时进行中：轮询每秒重复触发不能把计时重置
     bgUnloadTimer = setTimeout(async () => {
       bgUnloadTimer = null;
       if (!isPageAlive() || !bgUnloadEnabled || !session || bgUnloaded || !currentSrcClip) return;
-      if (!document.hidden && document.hasFocus()) return;
+      if (!shouldBackgroundUnload()) return;
       const before = await evoGet("/review-room/api/metrics").catch(() => null);
       if (!isPageAlive() || !bgUnloadEnabled || !session || bgUnloaded || !currentSrcClip) return;
+      if (!shouldBackgroundUnload()) return;
       bgPendingMemoryBefore = before?.memory?.webview2_mb ?? null;
       bgUnloaded = true;
       unloadVideo();
@@ -1063,15 +1075,22 @@ function initReviewRoomApp(root) {
     syncPlayerMedia();
   }
 
-  function onVisibilityChange() {
+  // 统一入口：页面隐藏或游戏在前台 → 排队卸载；两者都不成立 → 取消排队并恢复。
+  function evaluateBackgroundState() {
     if (!isPageAlive()) return;
-    if (document.hidden) scheduleBackgroundUnload();
+    if (shouldBackgroundUnload()) scheduleBackgroundUnload();
     else resumeFromBackgroundUnload();
   }
 
-  document.addEventListener("visibilitychange", onVisibilityChange, {signal: pageAbort.signal});
-  window.addEventListener("blur", scheduleBackgroundUnload, {signal: pageAbort.signal});
-  window.addEventListener("focus", resumeFromBackgroundUnload, {signal: pageAbort.signal});
+  // 用户在页面里点了播放 / 拖进度 / 逐帧：页面显然在前台，立即恢复（不等下一次轮询）。
+  function resumeOnUserAction() {
+    if (!bgUnloaded) return;
+    gameForeground = false;
+    resumeFromBackgroundUnload();
+  }
+
+  document.addEventListener("visibilitychange", evaluateBackgroundState, {signal: pageAbort.signal});
+  window.addEventListener("focus", evaluateBackgroundState, {signal: pageAbort.signal});
 
   byId("rrExportMetricsBtn")?.addEventListener("click", async () => {
     if (!isPageAlive()) return;
@@ -1104,6 +1123,7 @@ function initReviewRoomApp(root) {
     if (!isPageAlive()) return;
     const clipId = resolveActiveClipId(roomState);
     if (!clipId || !roomState?.playback) return;
+    resumeOnUserAction();
     playbackSync.resumeAfterAudioGesture();
     if (roomState.playback.state === "playing") {
       if (playbackSync.pausePending) {
@@ -1130,6 +1150,7 @@ function initReviewRoomApp(root) {
       if (!isPageAlive()) return;
       const clipId = resolveActiveClipId(roomState);
       if (!clipId) return;
+      resumeOnUserAction();
       playbackSync.cancelPendingPause();
       playbackSync.resumeAfterAudioGesture();
       const cmd = buildForcePlayCommand(clipId);
@@ -1145,6 +1166,7 @@ function initReviewRoomApp(root) {
       ? player.duration
       : (Number(activeClip?.duration) || 0);
     if (!clipId || duration <= 0) return;
+    resumeOnUserAction();
     const target = (Number(seekInput.value) / 1000) * duration;
     playbackSync.cancelPendingPause();
     const cmd = buildSeekCommand(clipId, target);
@@ -1153,12 +1175,14 @@ function initReviewRoomApp(root) {
 
   byId("rrStepBack").onclick = () => {
     if (!isPageAlive()) return;
+    resumeOnUserAction();
     const cmd = buildStepCommand(resolveActiveClipId(roomState), -1);
     if (cmd) sendWS(cmd);
   };
 
   byId("rrStepFwd").onclick = () => {
     if (!isPageAlive()) return;
+    resumeOnUserAction();
     const cmd = buildStepCommand(resolveActiveClipId(roomState), 1);
     if (cmd) sendWS(cmd);
   };

@@ -69,6 +69,123 @@ class ReviewRoomAutoCutTests(unittest.TestCase):
             self.assertEqual(sel_single["analysis_index"], 0)
             self.assertEqual(sel_single["export_index"], 0)
 
+    def test_audio_track_selection_ffmpeg_probe_without_sidecar(self):
+        stderr = """Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'C:/Rec/2026-12-24_031500.mp4':
+  Metadata:
+    major_brand     : isom
+    encoder         : Lavf60.3.100
+  Duration: 00:20:00.00, start: 0.000000, bitrate: 20000 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 1920x1080, 60 fps
+    Metadata:
+      handler_name    : VideoHandler
+  Stream #0:1[0x2](chi): Audio: aac (LC), 48000 Hz, stereo, fltp, 160 kb/s
+    Metadata:
+      handler_name    : 混音
+  Stream #0:2[0x3](chi): Audio: aac (LC), 48000 Hz, stereo, fltp, 160 kb/s
+    Metadata:
+      handler_name    : 电脑上所有的声音
+  Stream #0:3[0x4](chi): Audio: aac (LC), 48000 Hz, stereo, fltp, 160 kb/s
+    Metadata:
+      handler_name    : 麦克风
+"""
+        self.assertEqual(ac._parse_audio_tracks_from_ffmpeg_stderr(stderr), ["mix", "system", "mic"])
+        # 真实 name / title 优先于通用 SoundHandler，通用名不污染角色
+        mixed = """  Stream #0:0(und): Audio: aac, 48000 Hz
+    Metadata:
+      handler_name    : SoundHandler
+      name            : 麦克风
+  Stream #0:1(und): Audio: aac, 48000 Hz
+    Metadata:
+      name            : 游戏
+      handler_name    : SoundHandler
+  Stream #0:2(und): Audio: aac, 48000 Hz
+    Metadata:
+      handler_name    : Core Media Audio
+"""
+        self.assertEqual(ac._parse_audio_tracks_from_ffmpeg_stderr(mixed), ["mic", "game", "unknown"])
+
+        with tempfile.TemporaryDirectory(prefix="evo-ac-probe-") as tmp:
+            video = Path(tmp) / "2026-12-24_031500.mp4"
+            video.write_bytes(b"fake")
+            self.assertFalse(video.with_suffix(".json").exists())
+            proc = SimpleNamespace(stderr=stderr, stdout="", returncode=1)
+            with mock.patch.object(ac.subprocess, "run", return_value=proc):
+                sel = ac.select_audio_tracks(video, export_mode="mix", ffmpeg_path="ffmpeg.exe")
+        self.assertEqual(sel["source"], "ffmpeg")
+        self.assertEqual(sel["tracks"], ["mix", "system", "mic"])
+        self.assertEqual(sel["analysis_index"], 1)
+        self.assertEqual(sel["analysis_role"], "system")
+        self.assertEqual(sel["export_index"], 0)
+        self.assertEqual(sel["export_role"], "mix")
+
+    def test_build_autocut_upload_meta_matches_go_schema(self):
+        from datetime import datetime
+
+        with tempfile.TemporaryDirectory(prefix="evo-ac-meta-") as tmp:
+            video = Path(tmp) / "2026-12-24_031500_Apex.mp4"
+            video.write_bytes(b"fake")
+            start_ms = int(datetime(2026, 12, 24, 3, 15, 0).timestamp() * 1000)
+            self.assertEqual(ac.parse_recording_start_ms(video), start_ms)
+            # 旁路 .json 的 started 优先于文件名
+            video.with_suffix(".json").write_text(
+                json.dumps({"started": "2026-12-24T03:15:07"}), encoding="utf-8"
+            )
+            self.assertEqual(ac.parse_recording_start_ms(video), start_ms + 7000)
+            video.with_suffix(".json").unlink()
+
+            clip = {"requestedStart": 101.5, "requestedEnd": 130.25, "actualStart": 100.0, "actualEnd": 130.25}
+            meta = ac.build_autocut_upload_meta(video, clip, offset_minutes=480)
+            self.assertEqual(
+                meta["autoCut"],
+                {
+                    "startMs": 100000,
+                    "endMs": 130250,
+                    "requestedStartMs": 101500,
+                    "requestedEndMs": 130250,
+                    "offsetMinutes": 480,
+                },
+            )
+            self.assertEqual(meta["recordingTime"], {"at": start_ms + 100000, "source": "filename_start"})
+            # 服务端 origin := recordingTime.at - autoCut.startMs 还原录像开始时刻
+            self.assertEqual(meta["recordingTime"]["at"] - meta["autoCut"]["startMs"], start_ms)
+            self.assertNotIn("taskId", meta["autoCut"])
+
+            # 不是 Evo 命名又没有旁路 .json：取不到录像时刻，不带元数据
+            other = Path(tmp) / "random.mp4"
+            other.write_bytes(b"fake")
+            self.assertIsNone(ac.build_autocut_upload_meta(other, clip))
+
+    def test_autocut_controller_passes_extra_meta_on_upload(self):
+        uploads: list[tuple] = []
+
+        class FakeService:
+            def state_view(self):
+                return {"session": {"server_url": "http://x"}}
+
+            def upload_local_file(self, path, **kw):
+                uploads.append((path, kw))
+
+        with tempfile.TemporaryDirectory(prefix="evo-ac-ctl-") as tmp:
+            video = Path(tmp) / "2026-12-24_031500.mp4"
+            video.write_bytes(b"fake")
+            clip_path = Path(tmp) / "clip.mp4"
+            clip_path.write_bytes(b"clip")
+            tracks = {"export_index": 0}
+            cand = [{"start": 10.0, "end": 20.0}]
+            clip = {"path": str(clip_path), "requestedStart": 10.0, "requestedEnd": 20.0,
+                    "actualStart": 8.0, "actualEnd": 20.0}
+            ctl = ac.AutoCutController(
+                FakeService(), ffmpeg_finder=lambda: "ffmpeg", recording_dir_getter=lambda: tmp, data_dir=tmp
+            )
+            job = {"path": str(video), "video": video.name}
+            with mock.patch.object(ac, "detect_combat_segments", return_value={"tracks": tracks, "candidates": cand}), \
+                    mock.patch.object(ac, "slice_combat_clips", return_value={"clips": [clip]}):
+                ctl._run_job(job)
+        self.assertEqual(len(uploads), 1)
+        extra = uploads[0][1]["extra_meta"]
+        self.assertEqual(extra["autoCut"]["startMs"], 8000)
+        self.assertEqual(extra["recordingTime"]["source"], "filename_start")
+
     def test_combat_postprocess_denoise_and_merge(self):
         # 200 秒录像，25 fps 帧率 -> 5000 帧
         duration = 200.0
@@ -216,6 +333,77 @@ class ReviewRoomAutoCutTests(unittest.TestCase):
             for cb in (bad_listener, good_listener):
                 if cb in match_recording._RECORDING_SAVED_LISTENERS:
                     match_recording._RECORDING_SAVED_LISTENERS.remove(cb)
+
+    def _recorder_for_finish(self, match_recording, *, keep_only, keep_rules, path, delete):
+        """搭一个只走 _finish → work() 的 MatchRecorder，返回 (recorder, events)。events 记通知与删除的先后。"""
+        events: list[str] = []
+        highlights_stub = SimpleNamespace(
+            keep_only=lambda ffmpeg, p, picked, log=print: (delete and Path(p).unlink(missing_ok=True), events.append("keep_only")),
+            prune_unmatched=lambda p, rules, log=print: (delete and Path(p).unlink(missing_ok=True), events.append("prune")),
+        )
+        rec = SimpleNamespace(ffmpeg="ffmpeg", out_dir=Path(path).parent, finish=lambda info: path)
+        mr = match_recording.MatchRecorder.__new__(match_recording.MatchRecorder)
+        mr.log = lambda *_: None
+        mr._lock = threading.RLock()
+        mr.rec, mr.pending, mr.workers, mr.kp_snips, mr.kp_last = rec, [], [], [], {}
+        mr.knock_event = mr.knocked_event = mr.knocked_at = None
+        mr.covered = None
+        mr.legend_name = mr.stop_at = mr.match_account = mr.match_place = None
+        mr.genuine, mr.keep_only, mr.keep_rules, mr.limit = True, keep_only, keep_rules, 0
+        mr.note_place = lambda: None
+        mr._snapshot_account = lambda: None
+        mr._cancel_pending_start = lambda r: None
+        mr._wait_poll = lambda: None
+        mr._background = lambda fn, name: fn()
+        return mr, events, highlights_stub
+
+    def test_match_recording_notifies_only_after_keep_decision(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed in this environment")
+        stubs = {}
+        for mod_name in ("cv2", "onnxruntime", "rapidocr", "rapidocr_onnxruntime"):
+            if mod_name not in sys.modules:
+                stubs[mod_name] = SimpleNamespace(RapidOCR=object, __file__=__file__)
+        with mock.patch.dict(sys.modules, stubs):
+            try:
+                import match_recording
+            except ImportError as exc:
+                self.skipTest(f"match_recording dependencies not installed: {exc}")
+
+        def run_case(*, keep_only=None, keep_rules=None, delete=False):
+            with tempfile.TemporaryDirectory(prefix="evo-mr-notify-") as tmp:
+                path = Path(tmp) / "2026-12-24_031500.mp4"
+                path.write_bytes(b"video")
+                mr, events, hl = self._recorder_for_finish(
+                    match_recording, keep_only=keep_only, keep_rules=keep_rules, path=path, delete=delete
+                )
+                existed_at_notify: list[bool] = []
+
+                def listener(p):
+                    events.append("notify")
+                    existed_at_notify.append(Path(p).exists())
+
+                match_recording.register_recording_saved_listener(listener)
+                try:
+                    with mock.patch.object(match_recording, "highlights", hl), \
+                            mock.patch.object(match_recording.recorder, "enforce_limit", lambda *a, **k: None):
+                        mr._finish()
+                finally:
+                    match_recording._RECORDING_SAVED_LISTENERS.remove(listener)
+                return events, existed_at_notify
+
+        # 整局一定留着：拼好立即通知
+        self.assertEqual(run_case()[0], ["notify"])
+        # 按条件保留：不满足被删 → 不通知；满足留着 → 判完之后才通知
+        self.assertEqual(run_case(keep_rules={"enabled": True}, delete=True)[0], ["prune"])
+        events, existed = run_case(keep_rules={"enabled": True}, delete=False)
+        self.assertEqual(events, ["prune", "notify"])
+        self.assertEqual(existed, [True])
+        # 只录高光：整局被删不通知；剪辑失败整局留着才通知
+        self.assertEqual(run_case(keep_only={"events": ["kill"]}, delete=True)[0], ["keep_only"])
+        self.assertEqual(run_case(keep_only={"events": ["kill"]}, delete=False)[0], ["keep_only", "notify"])
 
     def test_app_window_deactivate_low_memory_and_live_room_no_suspend(self):
         if sys.platform != "win32":

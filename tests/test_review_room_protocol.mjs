@@ -316,6 +316,18 @@ test("review_room.html rate options match playback.go and include force-play con
   assert.match(html, /id="rrForcePlayBtn"/);
 });
 
+test("review-room-app.mjs background unload only on hidden page or game foreground (no blur trigger)", () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, "panel/static/review-room/review-room-app.mjs"), "utf8");
+  // 第二屏点 Discord / 弹出文件选择框都会 blur，绝不能因此卸载视频
+  assert.doesNotMatch(src, /addEventListener\(\s*"blur"\s*,\s*scheduleBackgroundUnload/);
+  assert.doesNotMatch(src, /document\.hasFocus\(\)/);
+  assert.match(src, /game_foreground/);
+  assert.match(src, /document\.hidden\s*\|\|\s*gameForeground/);
+  assert.match(src, /addEventListener\(\s*"visibilitychange"\s*,\s*evaluateBackgroundState/);
+  // 播放 / 拖进度 / 逐帧立即恢复
+  assert.ok((src.match(/resumeOnUserAction\(\);/g) || []).length >= 5);
+});
+
 test("review-room-app.mjs uses playback_heartbeat, PJAX cleanup, and removes broken applyPlaybackState", () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, "panel/static/review-room/review-room-app.mjs"), "utf8");
   assert.match(src, /__evoPageCleanup/);

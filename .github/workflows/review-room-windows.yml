@@ -42,6 +42,18 @@ jobs:
       - name: Run M2/M3 AutoCut, AudioTrack, Mel, WebView2 & Metrics tests
         run: python tests/test_review_room_autocut.py
 
+      - name: Run Evo OBS engine regression tests
+        run: python tests/test_obs_engine.py
+
+      - name: Run Evo recorder regression tests
+        run: python tests/test_recorder.py
+
+      - name: Run Evo light-mode regression tests
+        run: python tests/test_light.py
+
+      - name: Run Evo WebView2 regression tests
+        run: python tests/test_webview2.py
+
       - name: Run Evo sidebar regression tests
         run: python tests/test_side.py
 
@@ -61,4 +73,4 @@ jobs:
           python .github/scripts/ci_checks.py supply-chain
 
       - name: Compile check all modified Python modules & scripts
-        run: python -m py_compile code/review_room_cache.py code/review_room_client.py code/review_room_autocut.py code/panel_review_room.py code/panel_app.py code/panel_common.py code/panel_update.py code/evo_app.py code/match_recording.py code/app_window.py scripts/review_room_pair_peer.py tests/test_side.py tests/test_updater.py tests/test_review_room.py tests/test_review_room_autocut.py
+        run: python -m py_compile code/review_room_cache.py code/review_room_client.py code/review_room_autocut.py code/panel_review_room.py code/panel_app.py code/panel_common.py code/panel_update.py code/evo_app.py code/match_recording.py code/app_window.py scripts/review_room_pair_peer.py tests/test_side.py tests/test_updater.py tests/test_review_room.py tests/test_review_room_autocut.py tests/test_obs_engine.py tests/test_recorder.py tests/test_light.py tests/test_webview2.py

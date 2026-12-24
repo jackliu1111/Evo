@@ -618,6 +618,119 @@ class TestReviewRoomTwoPeerTransfer(unittest.TestCase):
             server.server_close()
 
 
+class TestReviewRoomMemoryMetrics(unittest.TestCase):
+    """M3 内存指标：只统计 Evo 自己的进程树，Proc.memory 本身就是 MB。"""
+
+    def setUp(self):
+        try:
+            import panel_review_room
+        except (ImportError, OSError, AttributeError) as exc:  # 非 Windows 没有 ctypes.WinDLL，或缺 Flask
+            self.skipTest(f"当前环境无法导入 panel_review_room（需 Windows + Flask）：{exc}")
+        self.prr = panel_review_room
+
+    @staticmethod
+    def _proc(pid, parent, name, created, memory):
+        import process_info
+        return process_info.Proc(pid, parent, name, created, 0.0, memory)
+
+    def _snapshot(self):
+        P = self._proc
+        procs = [
+            P(100, 1, "evo.exe", 1000, 80.0),                      # 托盘 / 面板（本进程）
+            P(200, 100, "evo.exe", 2000, 40.0),                    # 窗口
+            P(300, 200, "msedgewebview2.exe", 3000, 120.0),        # Evo 自己的 WebView2
+            P(400, 100, "ffmpeg.exe", 2500, 20.0),                 # Evo 的 ffmpeg
+            P(500, 1, "explorer.exe", 900, 50.0),
+            P(501, 500, "ms-teams.exe", 1100, 60.0),
+            P(502, 501, "msedgewebview2.exe", 1200, 300.0),        # Teams 的 WebView2（外人）
+            P(600, 9999, "msedgewebview2.exe", 1300, 200.0),       # Office / 小组件的孤儿 WebView2（外人）
+        ]
+        return {p.pid: p for p in procs}
+
+    def test_only_evo_process_tree_is_counted(self):
+        with patch.object(self.prr.process_info, "snapshot", return_value=self._snapshot()), \
+                patch.object(self.prr.os, "getpid", return_value=100):
+            m = self.prr._collect_memory_metrics()
+        self.assertEqual(m["source"], "process_info")
+        self.assertEqual(m["webview2_procs"], 1)
+        self.assertEqual(m["webview2_mb"], 120.0)  # 不含 Teams 300 与孤儿 200
+        self.assertEqual(m["evo_mb"], 140.0)       # 80 + 40 + 20，Proc.memory 已是 MB 不再除 1024*1024
+        self.assertGreater(m["evo_mb"], 0)
+        self.assertEqual(m["total_mb"], round(m["evo_mb"] + m["webview2_mb"], 1))
+        self.assertEqual(m["total_mb"], 260.0)
+
+    def test_psutil_fallback_is_restricted_to_own_children(self):
+        import types
+
+        class _Err(Exception):
+            pass
+
+        def _fake_proc(name, mb):
+            return types.SimpleNamespace(
+                name=lambda: name,
+                memory_info=lambda: types.SimpleNamespace(rss=int(mb * 1024 * 1024)),
+            )
+
+        me = types.SimpleNamespace(
+            memory_info=lambda: types.SimpleNamespace(rss=50 * 1024 * 1024),
+            children=lambda recursive=True: [_fake_proc("msedgewebview2.exe", 30), _fake_proc("ffmpeg.exe", 10)],
+        )
+
+        def _scan_all(*a, **k):
+            raise AssertionError("psutil.process_iter 会扫到无关进程，不应被调用")
+
+        fake_psutil = types.SimpleNamespace(Process=lambda pid: me, process_iter=_scan_all, Error=_Err)
+        with patch.object(self.prr.process_info, "snapshot", return_value={}), \
+                patch.dict(sys.modules, {"psutil": fake_psutil}):
+            m = self.prr._collect_memory_metrics()
+        self.assertEqual(m["source"], "psutil")
+        self.assertEqual(m["webview2_procs"], 1)
+        self.assertEqual(m["webview2_mb"], 30.0)
+        self.assertEqual(m["evo_mb"], 60.0)
+        self.assertEqual(m["total_mb"], 90.0)
+
+
+class TestReviewRoomGameForeground(unittest.TestCase):
+    def setUp(self):
+        try:
+            import panel_review_room
+        except (ImportError, OSError, AttributeError) as exc:
+            self.skipTest(f"当前环境无法导入 panel_review_room（需 Windows + Flask）：{exc}")
+        self.prr = panel_review_room
+        self.prr._foreground_names.clear()
+        import types
+        self._fake_game_detect = types.SimpleNamespace(GAME_PROCESSES={"r5apex.exe", "r5apex_dx12.exe"})
+
+    def _procs(self):
+        import process_info
+        return {
+            10: process_info.Proc(10, 1, "r5apex_dx12.exe", 1, 0.0, 4000.0),
+            20: process_info.Proc(20, 1, "discord.exe", 1, 0.0, 300.0),
+        }
+
+    def _check(self, pid):
+        with patch.object(self.prr.sys, "platform", "win32"), \
+                patch.dict(sys.modules, {"game_detect": self._fake_game_detect}), \
+                patch.object(self.prr, "_foreground_pid", return_value=pid), \
+                patch.object(self.prr.process_info, "snapshot", return_value=self._procs()):
+            return self.prr._is_game_foreground()
+
+    def test_game_in_foreground_true_other_app_false(self):
+        self.assertTrue(self._check(10))
+        self._prr_reset()
+        self.assertFalse(self._check(20))   # 二号屏上的 Discord 在前台：不算游戏前台
+        self._prr_reset()
+        self.assertFalse(self._check(0))    # 取不到前台窗口
+
+    def _prr_reset(self):
+        self.prr._foreground_names.clear()
+
+    def test_non_windows_is_always_false(self):
+        with patch.object(self.prr.sys, "platform", "linux"), \
+                patch.object(self.prr, "_foreground_pid", side_effect=AssertionError("非 Windows 不应查询前台")):
+            self.assertFalse(self.prr._is_game_foreground())
+
+
 class TestReviewRoomFlaskRoutes(unittest.TestCase):
     def test_flask_range_streaming_and_private_update_guard(self):
         try:
@@ -719,6 +832,37 @@ class TestReviewRoomFlaskRoutes(unittest.TestCase):
                 finally:
                     server.shutdown()
                     server.server_close()
+            finally:
+                os.environ.pop("EVO_REVIEW_CACHE_DIR", None)
+
+
+    def test_metrics_and_state_expose_real_memory_and_game_foreground(self):
+        try:
+            import flask  # noqa: F401
+        except ImportError:
+            self.skipTest("当前 Python 环境未安装 Flask，跳过路由集成测试")
+        if sys.platform != "win32":
+            self.skipTest("真实进程内存采样仅在 Windows（process_info / psutil）上验证")
+
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["EVO_REVIEW_CACHE_DIR"] = str(Path(td) / ".apex-review-cache")
+            try:
+                import panel_app
+                import panel_review_room
+
+                panel_review_room._service = None
+                client = panel_app.app.test_client()
+                tok = panel_app.app.config["TOKEN"]
+                metrics = client.get(f"/review-room/api/metrics?t={tok}", base_url="http://127.0.0.1:5000")
+                self.assertEqual(metrics.status_code, 200)
+                body = metrics.get_json()
+                self.assertGreater(body["memory"]["evo_mb"], 0, msg=str(body["memory"]))
+                self.assertEqual(body["memory"]["total_mb"],
+                                 round(body["memory"]["evo_mb"] + body["memory"]["webview2_mb"], 1))
+                self.assertIsInstance(body["game_foreground"], bool)
+                state = client.get(f"/review-room/api/state?t={tok}", base_url="http://127.0.0.1:5000")
+                self.assertEqual(state.status_code, 200)
+                self.assertIsInstance(state.get_json()["game_foreground"], bool)
             finally:
                 os.environ.pop("EVO_REVIEW_CACHE_DIR", None)
 

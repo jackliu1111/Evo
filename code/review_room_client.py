@@ -36,6 +36,8 @@ HTTP_TIMEOUT_SECONDS = 30
 CHUNK_TIMEOUT_SECONDS = 120
 MAX_CHUNK_RETRIES = 4
 LOG_RING_LIMIT = 80
+# 登记片段时允许调用方附带的可选字段（自动剪辑区间 / 录像时刻）；其余字段一律丢弃，避免覆盖视频元数据
+_UPLOAD_EXTRA_META_KEYS = frozenset({"autoCut", "recordingTime"})
 
 
 def normalize_server_url(raw: str) -> str:
@@ -482,8 +484,11 @@ class ReviewRoomService:
         existing_job_id: str | None = None,
         _expected_room: str | None = None,
         _cancel: threading.Event | None = None,
+        extra_meta: dict | None = None,
     ) -> dict:
-        """在当前房间登记本地视频并挂载源文件；等待房间快照下发 uploadFocus 后再开始分片 PUT。"""
+        """在当前房间登记本地视频并挂载源文件；等待房间快照下发 uploadFocus 后再开始分片 PUT。
+
+        extra_meta：随登记请求带上的可选字段（仅 autoCut、recordingTime，如自动剪辑的区间与录像时刻），不能覆盖视频元数据。"""
         with self._lock:
             if not self._session:
                 raise RuntimeError("尚未加入复盘房")
@@ -493,6 +498,7 @@ class ReviewRoomService:
             cancel = _cancel or self._cancel
         fpath = Path(file_path).resolve()
         ffmpeg_path = self._ffmpeg_finder() if callable(self._ffmpeg_finder) else None
+        safe_extra = {k: v for k, v in (extra_meta or {}).items() if k in _UPLOAD_EXTRA_META_KEYS}
 
         job_id = existing_job_id
         if job_id is None:
@@ -525,7 +531,7 @@ class ReviewRoomService:
                 url,
                 method="POST",
                 headers={"Authorization": f"Bearer {sess['token']}"},
-                body={**meta, "fingerprint": fingerprint, "preferDirect": False},
+                body={**safe_extra, **meta, "fingerprint": fingerprint, "preferDirect": False},
             )
             if not isinstance(clip, dict) or not clip.get("id"):
                 raise RuntimeError("服务端未返回有效片段编号")

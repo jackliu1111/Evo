@@ -936,6 +936,7 @@ class MatchRecorder:
             # 里面没有击杀/助攻，这一局会被当成"没满足条件"整局删掉（复核 2026-12-06）。整局留着，
             # 下次清理还有机会（.json 在，事件就没有）。
             self.log("录像：事件没写进 .json，这一局先不剪高光、也不按条件删（整局留着）")
+            self._notify_if_kept(job)
         elif job["keep_only"] is not None:  # 只录高光：击杀、助攻都标上了，现在剪（几秒，放后台）
             self._background(lambda: self._keep_only(job), "录像剪高光")
         elif job.get("keep_rules") is not None:  # 整局按条件保留：击杀、助攻读完以后看留不留
@@ -953,6 +954,7 @@ class MatchRecorder:
                 )
             if unsure:
                 self.log("录像：这一局有几次击杀 / 助攻没读出来，保留条件判断不了，整局留着")
+                self._notify_if_kept(job)
             else:
                 self._background(lambda: self._prune_unmatched(job), "录像按条件清理")
 
@@ -1025,12 +1027,23 @@ class MatchRecorder:
             Path(job["saved"]).unlink(missing_ok=True)
             job["saved"] = None
 
+    def _notify_if_kept(self, job):
+        """带了只录高光 / 按条件保留的一局，整局 MP4 要等这两步判完才知道留不留：
+        留下的才通知扩展回调（避免自动剪辑撞上正在被删的整局文件）；没带这两项的在拼好时已通知过。"""
+        if job.get("keep_only") is None and job.get("keep_rules") is None:
+            return
+        path = job.get("path")
+        if path is not None and Path(path).exists():
+            _notify_recording_saved(path, self.log)
+
     def _keep_only(self, job):
         highlights.keep_only(job["ffmpeg"], job["path"], job["keep_only"], log=self.log)
+        self._notify_if_kept(job)
         recorder.enforce_limit(job["out_dir"], job["limit"], log=self.log)
 
     def _prune_unmatched(self, job):
         highlights.prune_unmatched(job["path"], job["keep_rules"], log=self.log)
+        self._notify_if_kept(job)
         recorder.enforce_limit(job["out_dir"], job["limit"], log=self.log)
 
     def _finish(self):
@@ -1091,11 +1104,16 @@ class MatchRecorder:
                 self._wait_poll()
                 job["path"] = path = rec.finish(info)
                 if path is not None:
-                    _notify_recording_saved(path, self.log)
-                    if job["keep_only"] is not None and not job["snips"]:  # 只录高光、没有要读的击杀：拼好就剪
+                    # 整局要不要留，得等 keep_only / prune_unmatched 判完：先通知会让自动剪辑撞上随后被删的文件。
+                    # 没带这两项的整局一定留着，拼好就通知；带了的在判完后只通知还在的（有要读的击杀时在 _read_kills 之后）
+                    if job["keep_only"] is None and job["keep_rules"] is None:
+                        _notify_recording_saved(path, self.log)
+                    elif job["keep_only"] is not None and not job["snips"]:  # 只录高光、没有要读的击杀：拼好就剪
                         highlights.keep_only(job["ffmpeg"], path, job["keep_only"], log=self.log)
+                        self._notify_if_kept(job)
                     elif job["keep_rules"] is not None and not job["snips"]:  # 整局按条件保留、没有要读的击杀：拼好就判
                         highlights.prune_unmatched(path, job["keep_rules"], log=self.log)
+                        self._notify_if_kept(job)
                     recorder.enforce_limit(job["out_dir"], job["limit"], log=self.log)
             finally:
                 job["finished"].set()

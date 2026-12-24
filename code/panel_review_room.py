@@ -21,6 +21,7 @@ from pathlib import Path
 from flask import Blueprint, current_app, jsonify, render_template, request, send_file
 
 import app_settings
+import evo_usage
 import process_info
 import recorder
 from paths import DATA_DIR
@@ -216,60 +217,114 @@ def _percentile(values: list[float], p: float) -> float:
     return round(float(ordered[idx]), 2)
 
 
-def _collect_memory_metrics() -> dict:
-    """采样当前 Evo 进程与 WebView2 进程的内存占用（优先 Windows 专用工作集，跨平台兜底 psutil）。"""
-    webview_mb = 0.0
-    webview_procs = 0
-    evo_mb = 0.0
-    total_mb = 0.0
-    source = "unavailable"
-    try:
-        snap = process_info.snapshot()
-        if snap:
-            source = "process_info"
-            my_pid = os.getpid()
-            for proc in snap.values():
-                name = str(getattr(proc, "name", "") or "").lower()
-                mb = float(getattr(proc, "mem", 0) or 0) / (1024 * 1024)
-                if name == "msedgewebview2.exe":
-                    webview_mb += mb
-                    webview_procs += 1
-                    total_mb += mb
-                elif proc.pid == my_pid or name in ("evo.exe", "ffmpeg.exe"):
-                    evo_mb += mb
-                    total_mb += mb
-            return {
-                "source": source,
-                "webview2_mb": round(webview_mb, 1),
-                "webview2_procs": webview_procs,
-                "evo_mb": round(evo_mb, 1),
-                "total_mb": round(total_mb, 1),
-            }
-    except Exception:
-        pass
-    try:
-        import psutil
-
-        source = "psutil"
-        me = psutil.Process(os.getpid())
-        evo_mb = me.memory_info().rss / (1024 * 1024)
-        for proc in psutil.process_iter(["name", "memory_info"]):
-            name = (proc.info.get("name") or "").lower()
-            if name == "msedgewebview2.exe":
-                info = proc.info.get("memory_info")
-                if info is not None:
-                    webview_mb += getattr(info, "private", info.rss) / (1024 * 1024)
-                    webview_procs += 1
-        total_mb = evo_mb + webview_mb
-    except Exception:
-        pass
+def _memory_payload(source: str, webview_mb: float, webview_procs: int, evo_mb: float) -> dict:
     return {
         "source": source,
         "webview2_mb": round(webview_mb, 1),
         "webview2_procs": webview_procs,
         "evo_mb": round(evo_mb, 1),
-        "total_mb": round(total_mb, 1),
+        "total_mb": round(evo_mb + webview_mb, 1),
     }
+
+
+def _collect_memory_metrics() -> dict:
+    """采样 Evo 自己进程树（托盘/面板、窗口、Evo 的 WebView2、ffmpeg、记录子进程）的内存占用（MB）。
+
+    只统计 Evo 子树：系统里 Teams / Office / 小组件等无关的 msedgewebview2.exe 一律不算，
+    否则「卸载前后 WebView2 内存」对比会被别人的进程淹没。
+    优先 Windows 专用工作集（process_info，Proc.memory 已是 MB），跨平台兜底 psutil（同样只限自己的子树）。
+    """
+    my_pid = os.getpid()
+    try:
+        snap = process_info.snapshot()
+        if snap and my_pid in snap:
+            webview_mb = 0.0
+            webview_procs = 0
+            evo_mb = 0.0
+            for pid in evo_usage.own_descendants(snap, my_pid):
+                proc = snap[pid]
+                mb = float(proc.memory or 0)
+                if str(proc.name or "").lower() == "msedgewebview2.exe":
+                    webview_mb += mb
+                    webview_procs += 1
+                else:
+                    evo_mb += mb
+            return _memory_payload("process_info", webview_mb, webview_procs, evo_mb)
+    except Exception:
+        pass
+    try:
+        import psutil
+
+        me = psutil.Process(my_pid)
+        mb_of = lambda info: getattr(info, "private", None) or info.rss  # noqa: E731
+        evo_mb = mb_of(me.memory_info()) / (1024 * 1024)
+        webview_mb = 0.0
+        webview_procs = 0
+        for child in me.children(recursive=True):
+            try:
+                name = (child.name() or "").lower()
+                mb = mb_of(child.memory_info()) / (1024 * 1024)
+            except psutil.Error:
+                continue
+            if name == "msedgewebview2.exe":
+                webview_mb += mb
+                webview_procs += 1
+            else:
+                evo_mb += mb
+        return _memory_payload("psutil", webview_mb, webview_procs, evo_mb)
+    except Exception:
+        pass
+    return _memory_payload("unavailable", 0.0, 0, 0.0)
+
+
+_FOREGROUND_NAME_TTL_S = 5.0
+_foreground_names: dict[int, tuple[str, float]] = {}
+_foreground_lock = threading.Lock()
+
+
+def _foreground_pid() -> int:
+    """当前前台窗口所属进程号（只读 user32，不打开任何进程）；取不到返回 0。"""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return 0
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def _process_name_of(pid: int) -> str:
+    """单个进程号对应的小写进程名：走 process_info.snapshot（不打开进程、不碰游戏），并按 PID 短暂缓存。"""
+    now = time.monotonic()
+    with _foreground_lock:
+        hit = _foreground_names.get(pid)
+        if hit and now < hit[1]:
+            return hit[0]
+    proc = process_info.snapshot().get(pid)
+    name = str(proc.name or "").lower() if proc is not None else ""
+    with _foreground_lock:
+        if len(_foreground_names) > 32:
+            _foreground_names.clear()
+        _foreground_names[pid] = (name, now + _FOREGROUND_NAME_TTL_S)
+    return name
+
+
+def _is_game_foreground() -> bool:
+    """Apex 是否正是当前前台窗口（仅 Windows；其它平台恒为 False）。供后台轻量模式判断「玩家在打游戏」。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        pid = _foreground_pid()
+        if pid <= 0:
+            return False
+        import game_detect
+
+        return _process_name_of(pid) in game_detect.GAME_PROCESSES
+    except Exception:
+        return False
 
 
 @bp.get("/review-room")
@@ -301,6 +356,7 @@ def api_state():
         **get_service().state_view(),
         autocut=get_autocut().status(),
         bg_unload=configured_bg_unload(),
+        game_foreground=_is_game_foreground(),
     )
 
 
@@ -358,6 +414,7 @@ def api_metrics():
         ts=time.time(),
         build_tag=PRIVATE_BUILD_TAG,
         memory=_collect_memory_metrics(),
+        game_foreground=_is_game_foreground(),
         range_ms={
             "count": len(latencies),
             "p50": _percentile(latencies, 50),

@@ -55,7 +55,14 @@ MAX_STEM_UTF8_BYTES = 80
 JOB_HISTORY_LIMIT = 40
 
 _AUDIO_STREAM_RE = re.compile(r"Stream\s+#0:(\d+)(?:\[[^\]]*\])?(?:\([^)]*\))?:\s*Audio:", re.I)
-_TITLE_LINE_RE = re.compile(r"^\s*title\s*:\s*(.+)$", re.I)
+# ffmpeg -i 在每条音频流下打印的元数据：Evo 的 MP4 是 `handler_name : 混音` + `name : ...`，别的封装器可能是 `title : ...`
+_TITLE_LINE_RE = re.compile(r"^\s*(title|handler_name|name)\s*:\s*(.+)$", re.I)
+# MP4 封装器给每条音轨写的通用 handler 名，不代表轨道用途；不能拿来判角色，更不能盖掉真正的 name / title
+_GENERIC_TRACK_LABELS = frozenset({
+    "soundhandler", "audiohandler", "soundmediahandler", "audiomediahandler",
+    "coremediaaudio", "isomedia", "mp4audiohandler", "mp4soundhandler", "mediahandler", "videohandler",
+})
+_EVO_START_NAME_RE = re.compile(r"^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)(?:_|$)")
 _BAD_FS_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
@@ -89,6 +96,31 @@ def _classify_track_role(label: str) -> str:
     return "unknown"
 
 
+def _is_generic_track_label(label: str) -> bool:
+    return re.sub(r"[\s_\-]+", "", str(label or "")).lower() in _GENERIC_TRACK_LABELS
+
+
+def _parse_audio_tracks_from_ffmpeg_stderr(text: str) -> list[str]:
+    """从 `ffmpeg -i` 的 stderr 里按音频流顺序取角色：读 title / name / handler_name，忽略通用 handler 名。"""
+    roles: list[str] = []
+    in_audio = False
+    for line in (text or "").splitlines():
+        if _AUDIO_STREAM_RE.search(line):
+            roles.append("unknown")
+            in_audio = True
+            continue
+        if in_audio:
+            if line.strip().startswith("Stream #"):
+                in_audio = False
+                continue
+            tm = _TITLE_LINE_RE.match(line)
+            if tm and roles and roles[-1] == "unknown":
+                label = tm.group(2).strip()
+                if not _is_generic_track_label(label):
+                    roles[-1] = _classify_track_role(label)
+    return roles
+
+
 def _probe_audio_tracks_ffmpeg(video_path: Path, ffmpeg_path: str | Path) -> list[str]:
     try:
         kwargs = {}
@@ -106,21 +138,7 @@ def _probe_audio_tracks_ffmpeg(video_path: Path, ffmpeg_path: str | Path) -> lis
         )
     except (OSError, subprocess.SubprocessError):
         return []
-    roles: list[str] = []
-    in_audio = False
-    for line in (proc.stderr or "").splitlines():
-        if _AUDIO_STREAM_RE.search(line):
-            roles.append("unknown")
-            in_audio = True
-            continue
-        if in_audio:
-            if line.strip().startswith("Stream #"):
-                in_audio = False
-                continue
-            tm = _TITLE_LINE_RE.match(line)
-            if tm and roles:
-                roles[-1] = _classify_track_role(tm.group(1))
-    return roles
+    return _parse_audio_tracks_from_ffmpeg_stderr(proc.stderr)
 
 
 def select_audio_tracks(
@@ -755,6 +773,74 @@ def slice_combat_clips(
     return {"output_dir": str(out_dir), "clips": clips_out}
 
 
+def parse_recording_start_ms(video_path: Path | str) -> int | None:
+    """录像开始时刻（Unix 毫秒）：优先旁路 .json 的 `started`（本机本地时间），其次 Evo 文件名 `YYYY-MM-DD_HHMMSS[_...]`。"""
+    vpath = Path(video_path)
+    started = None
+    try:
+        meta = json.loads(vpath.with_suffix(".json").read_text(encoding="utf-8"))
+        if isinstance(meta, dict) and isinstance(meta.get("started"), str):
+            started = datetime.fromisoformat(meta["started"].strip())
+    except (OSError, ValueError, TypeError):
+        started = None
+    if started is None:
+        m = _EVO_START_NAME_RE.match(vpath.stem)
+        if m:
+            try:
+                started = datetime(*(int(x) for x in m.groups()))
+            except ValueError:
+                started = None
+    if started is None:
+        return None
+    try:
+        return int(round(started.timestamp() * 1000))
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def build_autocut_upload_meta(
+    video_path: Path | str,
+    clip: dict,
+    *,
+    source_start_ms: int | None = None,
+    offset_minutes: int | None = None,
+) -> dict | None:
+    """生成上传片段登记时的 `autoCut` + `recordingTime`（与复盘房服务端 auto_cut.go / arrangement.go 对齐）。
+
+    - startMs / endMs：片段在整局录像里的起止（毫秒，startMs 为关键帧吸附后的实际起点）；requestedStartMs / requestedEndMs 为 AI 原始区间
+    - offsetMinutes：本机相对 UTC 的偏移分钟，东八区为 +480（服务端 `FixedZone(offset*60)`）
+    - recordingTime.at = 录像开始时刻 + startMs，source = "filename_start"，服务端 `origin = at - startMs` 即还原录像开始时刻
+    取不到录像开始时刻时返回 None（照常上传，只是不参与自动分组）。
+    """
+    if source_start_ms is None:
+        source_start_ms = parse_recording_start_ms(video_path)
+    if source_start_ms is None:
+        return None
+    start_ms = int(round(float(clip["actualStart"]) * 1000))
+    end_ms = int(round(float(clip["actualEnd"]) * 1000))
+    if start_ms < 0 or end_ms <= start_ms:
+        return None
+    at = int(source_start_ms) + start_ms
+    if offset_minutes is None:
+        try:
+            offset = datetime.fromtimestamp(at / 1000).astimezone().utcoffset()
+            offset_minutes = int(round(offset.total_seconds() / 60)) if offset is not None else 0
+        except (OverflowError, OSError, ValueError):
+            offset_minutes = 0
+    auto_cut = {
+        "startMs": start_ms,
+        "endMs": end_ms,
+        "offsetMinutes": int(offset_minutes),
+    }
+    if clip.get("requestedStart") is not None and clip.get("requestedEnd") is not None:
+        req_start = max(start_ms, int(round(float(clip["requestedStart"]) * 1000)))
+        req_end = min(end_ms, int(round(float(clip["requestedEnd"]) * 1000)))
+        if req_end > req_start:
+            auto_cut["requestedStartMs"] = req_start
+            auto_cut["requestedEndMs"] = req_end
+    return {"autoCut": auto_cut, "recordingTime": {"at": at, "source": "filename_start"}}
+
+
 class AutoCutController:
     """后台串行自动剪辑队列：接收 Evo 录屏完成事件或手动触发，切片后自动入队上传复盘房。"""
 
@@ -874,8 +960,13 @@ class AutoCutController:
         clips = sliced["clips"]
         self._update(job, stage="uploading", percent=90, clips_count=len(clips))
         uploaded = 0
+        source_start_ms = parse_recording_start_ms(job["path"])
         for item in clips:
-            self._service.upload_local_file(item["path"])
+            extra_meta = build_autocut_upload_meta(job["path"], item, source_start_ms=source_start_ms)
+            if extra_meta:
+                self._service.upload_local_file(item["path"], extra_meta=extra_meta)
+            else:
+                self._service.upload_local_file(item["path"])
             uploaded += 1
             self._update(job, uploaded_count=uploaded)
         self._update(job, stage="done", percent=100)

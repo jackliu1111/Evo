@@ -143,11 +143,11 @@ def unit_checks(tmp):
     amd = obs_engine.encoder_settings(rules, "h264_texture_amf", 5600)
     intel = obs_engine.encoder_settings(rules, "obs_qsv11_v2", 5600)
     out[f"编码器的设置照 Evo 给 ffmpeg 的：N 卡 VBR preset p4（OBS 33 读 preset 不读 preset2）、前瞻关、AQ 默认关、最高 1.5 倍、"
-        f"每 2 秒一个关键帧、B 帧 3；A 卡 B 帧 2；Intel 不开（{nv}）"] = (
+        f"每 2 秒一个关键帧、B 帧取 config 的 b_frames.nvenc（私房分支为 0）；A 卡 B 帧 2；Intel 不开（{nv}）"] = (
         nv["rate_control"] == "VBR" and nv["preset"] == "p4" and nv["preset2"] == "p4" and nv["lookahead"] is False
         and nv["adaptive_quantization"] is False and "psycho_aq" not in nv
         and nv["bitrate"] == 5600 and nv["max_bitrate"] == 8400
-        and nv["keyint_sec"] == 2 and nv["bf"] == 3 and amd["bf"] == 2 and amd["preset"] == "balanced" and intel["bf"] == 0)
+        and nv["keyint_sec"] == 2 and nv["bf"] == rules["b_frames"]["nvenc"] and amd["bf"] == 2 and amd["preset"] == "balanced" and intel["bf"] == 0)
     # AMF 的额外参数走 ffmpeg_opts 字符串（2026-12-09，照 OBS 33 的 texture-amf.cpp 和 amf-options wiki）：
     # 顶层只认 rate_control / bitrate / cqp / preset / keyint_sec / pre_analysis / profile / bf；
     # 其余参数放进 ffmpeg_opts，键名是全小写下划线（enforce_hrd=true vbaq=true），且不传 usage=transcoding（OBS 已设过，
@@ -317,7 +317,7 @@ def unit_checks(tmp):
     out["写出来的 OBS 设置：画布和输出、60 帧、编码器、录到哪（混合 MP4）、三条音轨的名字；画面等比放进画布；不放托盘图标、不弹向导"] = (
         "BaseCX=1920" in ini and "OutputCY=1080" in ini and "FPSInt=60" in ini and "RecEncoder=obs_nvenc_h264_tex" in ini
         and f"RecFilePath={rec_dir}" in ini and "RecFormat2=hybrid_mp4" in ini and "RecTracks=7" in ini
-        and "Track3Name=麦克风" in ini and enc["bf"] == 3 and items[0]["bounds_type"] == 2 and items[0]["bounds"] == {"x": 1920.0, "y": 1080.0}
+        and "Track3Name=麦克风" in ini and enc["bf"] == rules["b_frames"]["nvenc"] and items[0]["bounds_type"] == 2 and items[0]["bounds"] == {"x": 1920.0, "y": 1080.0}
         and items[1]["visible"] is False and "SysTrayEnabled=false" in user and "FirstRun=true" in user and "AdapterIdx" not in user
         and not (conf / "plugin_config" / "obs-websocket").exists())
 
@@ -804,7 +804,7 @@ def adapter_checks(tmp):
             and plain == {"adapter": 0, "gpu": "amf", "prefer": None})
 
         # H.265 开录失败自动改用 H.264 再试一次（免得整局没录上）：第一次 OBS 收到 start 后马上 stopped_at 停掉，
-        # _begin 立刻报错并回退到 H.264（重算码率与 bf=3），第二次成功开录
+        # _begin 立刻报错并回退到 H.264（重算码率与 bf 取 config 的 b_frames.nvenc），第二次成功开录
         obs_engine.probe = lambda *a, **k: {
             "encoders": ["obs_nvenc_hevc_tex", "obs_nvenc_h264_tex", "obs_x264"],
             "started": True, "nvenc": None, "driver": None, "retry": False,
@@ -846,7 +846,7 @@ def adapter_checks(tmp):
         out[f"H.265 开录失败时自动改用 H.264 再试一次（{[r['encoder'] for r in fb_runs]}，bf={[r['bf'] for r in fb_runs]}）"] = (
             len(fb_runs) == 2
             and fb_runs[0]["encoder"] == "obs_nvenc_hevc_tex" and fb_runs[0]["bf"] == 0
-            and fb_runs[1]["encoder"] == "obs_nvenc_h264_tex" and fb_runs[1]["bf"] == 3
+            and fb_runs[1]["encoder"] == "obs_nvenc_h264_tex" and fb_runs[1]["bf"] == rules["b_frames"]["nvenc"]
             and fb_rec.options.codec == "h264" and fb_rec.encoder == "obs_nvenc_h264_tex"
             and fb_rec.plan["bitrate"] == recorder.bitrate(rules, 1920, 1080, 60, "h264", "standard")
             and any("hevc 开录失败" in l and "改用 h264 再试一次" in l for l in fb_lines))
