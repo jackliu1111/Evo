@@ -617,8 +617,10 @@ def collect_process(stop, queue):
     evo_logger.addHandler(q_handler)
     try:
         import live_collect
+        import match_recording
         from capture import NeedRestart
 
+        match_recording.register_recording_saved_listener(lambda p: queue.put(("recording_saved", str(p))))
         try:
             live_collect.collect(stop=stop, log=_make_log(evo_logger), status=_QueueStatus(queue),
                                  usage_root=os.getppid())  # 对局中的占用：从托盘程序算起（连同窗口）
@@ -740,6 +742,13 @@ class Recorder:
             elif kind == "status":
                 status[rest[0]] = rest[1]
                 self.on_change()
+            elif kind == "recording_saved":
+                try:
+                    import panel_review_room
+
+                    panel_review_room.on_recording_saved(rest[0])
+                except Exception as exc:  # noqa: BLE001 复盘房自动剪辑联动失败不能影响主记录
+                    _write_log(self.log, f"复盘房自动剪辑触发失败：{exc}", logging.WARNING)
             elif kind == "restart":
                 if self._restarted:
                     self._last_error = time.monotonic()

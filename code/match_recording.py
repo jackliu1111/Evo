@@ -189,6 +189,23 @@ def _start_recording(rec, pid, cancel):
     return rec.start(pid)
 
 
+_RECORDING_SAVED_LISTENERS = []
+
+
+def register_recording_saved_listener(callback):
+    """注册整局录像拼装完成后的只读通知回调（供复盘房自动剪辑等扩展使用）。"""
+    if callable(callback) and callback not in _RECORDING_SAVED_LISTENERS:
+        _RECORDING_SAVED_LISTENERS.append(callback)
+
+
+def _notify_recording_saved(path, log):
+    for cb in list(_RECORDING_SAVED_LISTENERS):
+        try:
+            cb(path)
+        except Exception as exc:  # noqa: BLE001 扩展回调异常不得阻断录像主流程
+            log(f"录像：扩展回调执行失败（{exc}）")
+
+
 class MatchRecorder:
     """settings()：读设置（字典）；clock：time.monotonic（测试换）；
     obs_factory：录制策略是 OBS 时建 obs_control.ObsRecording；obs：找 OBS、看开没开、打开它（obs_control，测试换成假的）；
@@ -1074,6 +1091,7 @@ class MatchRecorder:
                 self._wait_poll()
                 job["path"] = path = rec.finish(info)
                 if path is not None:
+                    _notify_recording_saved(path, self.log)
                     if job["keep_only"] is not None and not job["snips"]:  # 只录高光、没有要读的击杀：拼好就剪
                         highlights.keep_only(job["ffmpeg"], path, job["keep_only"], log=self.log)
                     elif job["keep_rules"] is not None and not job["snips"]:  # 整局按条件保留、没有要读的击杀：拼好就判

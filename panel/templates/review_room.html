@@ -15,6 +15,7 @@
       </div>
       <div class="rr-cache-bar">
         <span id="rrCacheText">录像盘缓存：统计中…</span>
+        <button type="button" class="btn" id="rrExportMetricsBtn">导出流畅度诊断</button>
         <button type="button" class="btn" id="rrClearCacheBtn">清理缓存</button>
       </div>
     </div>
@@ -76,9 +77,29 @@
       <div class="rr-members" id="rrMembers"></div>
       <div class="rr-actions">
         <button type="button" class="btn" id="rrCopyInviteBtn">复制邀请信息</button>
+        <button type="button" class="btn" id="rrAutoCutPickBtn">手动剪一段录像</button>
         <button type="button" class="btn btn-primary" id="rrPickUploadBtn">上传本地视频</button>
         <button type="button" class="btn btn-danger" id="rrLeaveBtn">离开并清缓存</button>
       </div>
+    </div>
+
+    <div class="rr-policy-bar">
+      <label class="rr-check">
+        <input type="checkbox" id="rrAutoCutToggle" {% if autocut_enabled %}checked{% endif %}>
+        <span>Evo 录屏完结自动剪辑并上传</span>
+      </label>
+      <label class="rr-check">
+        <span>导出音轨</span>
+        <select id="rrAutoCutExportMode" aria-label="自动剪辑导出音轨">
+          <option value="mix" {% if autocut_export_mode != 'game' %}selected{% endif %}>混音（含队友语音）</option>
+          <option value="game" {% if autocut_export_mode == 'game' %}selected{% endif %}>仅游戏声</option>
+        </select>
+      </label>
+      <label class="rr-check">
+        <input type="checkbox" id="rrBgUnloadToggle" {% if bg_unload_enabled %}checked{% endif %}>
+        <span>切回游戏自动卸载视频省内存</span>
+      </label>
+      <span class="note" id="rrPolicyHint">分析优先用纯游戏轨 · 后台轻量模式待命</span>
     </div>
 
     <div class="rr-workspace">
@@ -127,6 +148,8 @@
           <h3>复盘清单 <span class="num muted" id="rrClipCount">0</span></h3>
         </div>
         <ul class="rr-clips-list" id="rrClipList"></ul>
+        <h4>自动剪辑任务</h4>
+        <ul class="rr-autocut-list" id="rrAutoCutList"></ul>
         <h4>本地传输日志</h4>
         <ul class="rr-log-list" id="rrLogList"></ul>
       </aside>

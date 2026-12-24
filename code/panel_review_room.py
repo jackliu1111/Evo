@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import mimetypes
 import os
@@ -20,8 +21,10 @@ from pathlib import Path
 from flask import Blueprint, current_app, jsonify, render_template, request, send_file
 
 import app_settings
+import process_info
 import recorder
 from paths import DATA_DIR
+from review_room_autocut import AutoCutController
 from review_room_cache import (
     CACHE_DIR_NAME,
     DEFAULT_CACHE_LIMIT_BYTES,
@@ -30,17 +33,23 @@ from review_room_cache import (
 )
 from review_room_client import ReviewRoomService, normalize_server_url
 
-PRIVATE_BUILD_TAG = "review-m1"
+PRIVATE_BUILD_TAG = "review-m3"
 PRIVATE_DISABLE_OFFICIAL_UPDATES = True
 
 SETTING_SERVER = "review_room_server"
 SETTING_CACHE_LIMIT_GB = "review_room_cache_limit_gb"
 SETTING_NICKNAME = "review_room_nickname"
+SETTING_AUTOCUT_ENABLED = "review_room_autocut_enabled"
+SETTING_AUTOCUT_EXPORT_MODE = "review_room_autocut_export_mode"
+SETTING_BG_UNLOAD = "review_room_bg_unload"
 
 bp = Blueprint("review_room", __name__)
 
 _service_lock = threading.Lock()
 _service: ReviewRoomService | None = None
+_autocut: AutoCutController | None = None
+_hook_registered = False
+_range_latencies_ms: deque[float] = deque(maxlen=200)
 
 
 def cache_root_dir() -> Path:
@@ -63,6 +72,25 @@ def configured_cache_limit_bytes() -> int:
     return DEFAULT_CACHE_LIMIT_BYTES
 
 
+def configured_autocut_enabled() -> bool:
+    raw = app_settings.get(SETTING_AUTOCUT_ENABLED)
+    return True if raw is None else bool(raw)
+
+
+def configured_autocut_export_mode() -> str:
+    raw = str(app_settings.get(SETTING_AUTOCUT_EXPORT_MODE) or "mix").strip().lower()
+    return raw if raw in ("mix", "game") else "mix"
+
+
+def configured_bg_unload() -> bool:
+    raw = app_settings.get(SETTING_BG_UNLOAD)
+    return True if raw is None else bool(raw)
+
+
+def _recording_dir() -> Path:
+    return Path(app_settings.get("recording_dir") or (DATA_DIR / "recordings"))
+
+
 def get_service() -> ReviewRoomService:
     global _service
     root = cache_root_dir()
@@ -80,6 +108,36 @@ def get_service() -> ReviewRoomService:
         return _service
 
 
+def get_autocut() -> AutoCutController:
+    global _autocut, _hook_registered
+    svc = get_service()
+    with _service_lock:
+        if _autocut is None:
+            _autocut = AutoCutController(
+                svc,
+                ffmpeg_finder=recorder.find_ffmpeg,
+                recording_dir_getter=_recording_dir,
+                data_dir=DATA_DIR,
+            )
+            _autocut.configure(
+                enabled=configured_autocut_enabled(),
+                export_mode=configured_autocut_export_mode(),
+            )
+        if not _hook_registered:
+            # 生产模式下录屏跑在独立 evo-collect 子进程，由 evo_app 通过队列转发给 on_recording_saved；
+            # 仅在同进程已加载 match_recording 时挂接进程内回调，避免托盘进程提前引入 numpy/OpenBLAS。
+            mr = sys.modules.get("match_recording")
+            if mr is not None and hasattr(mr, "register_recording_saved_listener"):
+                mr.register_recording_saved_listener(on_recording_saved)
+                _hook_registered = True
+        return _autocut
+
+
+def on_recording_saved(video_path: Path | str) -> dict | None:
+    """接收 Evo 录屏落盘事件（同进程或跨进程队列转发），投递给后台自动剪辑队列。"""
+    return get_autocut().on_recording_saved(video_path)
+
+
 def _check_get_token() -> bool:
     expected = str(current_app.config.get("TOKEN") or "")
     got = str(request.headers.get("X-Evo-Token") or request.args.get("t") or "")
@@ -93,7 +151,7 @@ def _form_json(field: str, default=None):
     return json.loads(raw)
 
 
-def _pick_video_files_native() -> list[str]:
+def _pick_video_files_native(*, title: str = "选择要上传到复盘房的视频", multi: bool = True) -> list[str]:
     """用原生文件选择框挑选本地视频（不把 GB 级文件塞进浏览器内存）。"""
     if sys.platform == "win32":
         import ctypes
@@ -132,12 +190,12 @@ def _pick_video_files_native() -> list[str]:
         ofn.lpstrFilter = "视频文件 (*.mp4;*.mkv;*.webm)\0*.mp4;*.mkv;*.webm\0所有文件 (*.*)\0*.*\0\0"
         ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
         ofn.nMaxFile = len(buf)
-        initial = str(app_settings.get("recording_dir") or (DATA_DIR / "recordings"))
+        initial = str(_recording_dir())
         if Path(initial).is_dir():
             ofn.lpstrInitialDir = initial
-        ofn.lpstrTitle = "选择要上传到复盘房的视频"
-        # OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
-        ofn.Flags = 0x00080000 | 0x00000200 | 0x00001000 | 0x00000008
+        ofn.lpstrTitle = title
+        # OFN_EXPLORER | [OFN_ALLOWMULTISELECT] | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
+        ofn.Flags = 0x00080000 | (0x00000200 if multi else 0) | 0x00001000 | 0x00000008
         if not ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
             return []
         parts = [p for p in buf[:].split("\0") if p]
@@ -150,9 +208,74 @@ def _pick_video_files_native() -> list[str]:
     return []
 
 
+def _percentile(values: list[float], p: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((p / 100.0) * (len(ordered) - 1)))))
+    return round(float(ordered[idx]), 2)
+
+
+def _collect_memory_metrics() -> dict:
+    """采样当前 Evo 进程与 WebView2 进程的内存占用（优先 Windows 专用工作集，跨平台兜底 psutil）。"""
+    webview_mb = 0.0
+    webview_procs = 0
+    evo_mb = 0.0
+    total_mb = 0.0
+    source = "unavailable"
+    try:
+        snap = process_info.snapshot()
+        if snap:
+            source = "process_info"
+            my_pid = os.getpid()
+            for proc in snap.values():
+                name = str(getattr(proc, "name", "") or "").lower()
+                mb = float(getattr(proc, "mem", 0) or 0) / (1024 * 1024)
+                if name == "msedgewebview2.exe":
+                    webview_mb += mb
+                    webview_procs += 1
+                    total_mb += mb
+                elif proc.pid == my_pid or name in ("evo.exe", "ffmpeg.exe"):
+                    evo_mb += mb
+                    total_mb += mb
+            return {
+                "source": source,
+                "webview2_mb": round(webview_mb, 1),
+                "webview2_procs": webview_procs,
+                "evo_mb": round(evo_mb, 1),
+                "total_mb": round(total_mb, 1),
+            }
+    except Exception:
+        pass
+    try:
+        import psutil
+
+        source = "psutil"
+        me = psutil.Process(os.getpid())
+        evo_mb = me.memory_info().rss / (1024 * 1024)
+        for proc in psutil.process_iter(["name", "memory_info"]):
+            name = (proc.info.get("name") or "").lower()
+            if name == "msedgewebview2.exe":
+                info = proc.info.get("memory_info")
+                if info is not None:
+                    webview_mb += getattr(info, "private", info.rss) / (1024 * 1024)
+                    webview_procs += 1
+        total_mb = evo_mb + webview_mb
+    except Exception:
+        pass
+    return {
+        "source": source,
+        "webview2_mb": round(webview_mb, 1),
+        "webview2_procs": webview_procs,
+        "evo_mb": round(evo_mb, 1),
+        "total_mb": round(total_mb, 1),
+    }
+
+
 @bp.get("/review-room")
 def page():
     svc = get_service()
+    ac = get_autocut()
     server_url = str(app_settings.get(SETTING_SERVER) or "")
     nickname = str(app_settings.get(SETTING_NICKNAME) or "")
     limit_gb = round(svc.cache.limit_bytes / (1024 ** 3), 2)
@@ -162,6 +285,9 @@ def page():
         server_url=server_url,
         nickname=nickname,
         cache_limit_gb=limit_gb,
+        autocut_enabled=ac.status()["enabled"],
+        autocut_export_mode=ac.status()["export_mode"],
+        bg_unload_enabled=configured_bg_unload(),
         initial_state=svc.state_view(),
     )
 
@@ -170,7 +296,76 @@ def page():
 def api_state():
     if not _check_get_token():
         return jsonify(ok=False, error="无效的面板口令"), 403
-    return jsonify(ok=True, **get_service().state_view())
+    return jsonify(
+        ok=True,
+        **get_service().state_view(),
+        autocut=get_autocut().status(),
+        bg_unload=configured_bg_unload(),
+    )
+
+
+@bp.post("/review-room/api/autocut/config")
+def api_autocut_config():
+    ac = get_autocut()
+    enabled_raw = request.form.get("enabled")
+    export_mode = str(request.form.get("export_mode") or "").strip().lower()
+    bg_unload_raw = request.form.get("bg_unload")
+
+    enabled = None
+    if enabled_raw is not None:
+        enabled = enabled_raw in ("1", "true", "True", "on")
+        app_settings.set_value(SETTING_AUTOCUT_ENABLED, enabled)
+    if export_mode:
+        if export_mode not in ("mix", "game"):
+            return jsonify(ok=False, error="导出音轨仅支持 mix 或 game"), 400
+        app_settings.set_value(SETTING_AUTOCUT_EXPORT_MODE, export_mode)
+    if bg_unload_raw is not None:
+        bg_unload = bg_unload_raw in ("1", "true", "True", "on")
+        app_settings.set_value(SETTING_BG_UNLOAD, bg_unload)
+
+    status = ac.configure(
+        enabled=enabled,
+        export_mode=export_mode or None,
+    )
+    return jsonify(ok=True, autocut=status, bg_unload=configured_bg_unload())
+
+
+@bp.post("/review-room/api/autocut/run")
+def api_autocut_run():
+    ac = get_autocut()
+    explicit = str(request.form.get("path") or "").strip()
+    if explicit:
+        paths = [explicit]
+    else:
+        paths = _pick_video_files_native(title="选择要自动剪辑并上传的录像", multi=False)
+    if not paths:
+        return jsonify(ok=True, cancelled=True, autocut=ac.status())
+    try:
+        job = ac.enqueue(paths[0], trigger="manual")
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    return jsonify(ok=True, cancelled=False, job=job, autocut=ac.status())
+
+
+@bp.get("/review-room/api/metrics")
+def api_metrics():
+    if not _check_get_token():
+        return jsonify(ok=False, error="无效的面板口令"), 403
+    latencies = list(_range_latencies_ms)
+    svc = get_service()
+    return jsonify(
+        ok=True,
+        ts=time.time(),
+        build_tag=PRIVATE_BUILD_TAG,
+        memory=_collect_memory_metrics(),
+        range_ms={
+            "count": len(latencies),
+            "p50": _percentile(latencies, 50),
+            "p95": _percentile(latencies, 95),
+            "max": round(max(latencies), 2) if latencies else 0.0,
+        },
+        cache=svc.cache.stats(),
+    )
 
 
 @bp.post("/review-room/api/config")
@@ -331,6 +526,7 @@ def media(room_id: str, clip_id: str):
     try:
         resp = send_file(path, mimetype=mime, conditional=True, max_age=0)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
+        _range_latencies_ms.append(elapsed_ms)
         resp.headers["X-Evo-Range-Ms"] = f"{elapsed_ms:.2f}"
         if is_cached:
             released = False

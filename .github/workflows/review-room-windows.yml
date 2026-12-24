@@ -8,7 +8,7 @@ on:
 
 jobs:
   windows-review-room:
-    name: Windows NTFS cache, Range & transfer tests
+    name: Windows NTFS cache, Range, AutoCut & WebView2 tests
     runs-on: windows-latest
     steps:
       - name: Checkout branch
@@ -24,14 +24,23 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install minimal runtime dependencies
-        run: python -m pip install --upgrade pip flask pillow psutil cryptography
+      - name: Install runtime & test dependencies
+        run: python -m pip install --upgrade pip flask pillow psutil cryptography numpy
 
-      - name: Run Review Room Python & Flask Range tests on Windows NTFS
+      - name: Run M1 Review Room NTFS cache & Flask Range tests
         run: python tests/test_review_room.py
 
-      - name: Run Invitation parser JS tests
-        run: node --test tests/test_review_room_invitation.mjs
+      - name: Run M2/M3 AutoCut, AudioTrack, Mel, WebView2 & Metrics tests
+        run: python tests/test_review_room_autocut.py
+
+      - name: Run JS unit tests (invitation parser & fluency metrics)
+        run: node --test tests/test_review_room_invitation.mjs tests/test_review_room_metrics.mjs
+
+      - name: Run Evo CI hygiene checks
+        run: |
+          python .github/scripts/ci_checks.py code-no-tests
+          python .github/scripts/ci_checks.py tester-isolation
+          python .github/scripts/ci_checks.py supply-chain
 
       - name: Compile check all modified Python modules
-        run: python -m py_compile code/review_room_cache.py code/review_room_client.py code/panel_review_room.py code/panel_app.py code/panel_common.py code/panel_update.py code/evo_app.py
+        run: python -m py_compile code/review_room_cache.py code/review_room_client.py code/review_room_autocut.py code/panel_review_room.py code/panel_app.py code/panel_common.py code/panel_update.py code/evo_app.py code/match_recording.py code/app_window.py

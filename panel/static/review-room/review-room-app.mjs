@@ -2,6 +2,7 @@ import {createPlaybackSync, formatTime} from "./playback.mjs";
 import {mountBrush} from "./brush.mjs";
 import {mountLaser} from "./laser.mjs";
 import {normalizeServerUrl, parseInvitation} from "./invitation.mjs";
+import {createFluencyTracker} from "./metrics.mjs";
 
 const byId = id => document.getElementById(id);
 const root = byId("rrApp");
@@ -10,6 +11,7 @@ const evoToken = root.dataset.evoToken || "";
 const CLOSE_REPLACED = 4000;
 const CLOSE_ENDED = 4001;
 const CLOSE_EXPIRED = 4004;
+const BG_UNLOAD_DELAY_MS = 3000;
 
 let session = null; // { server_url, room, member, token, pass, name, invite }
 let socket = null;
@@ -27,6 +29,12 @@ let reportedProgress = new Map();
 let lastReportedSources = "";
 let noticeTimer = null;
 let clockOffset = 0;
+let bgUnloadEnabled = byId("rrBgUnloadToggle")?.checked ?? true;
+let bgUnloadTimer = null;
+let bgUnloaded = false;
+let bgSavedTime = 0;
+let bgResumeStartedAt = null;
+let bgPendingMemoryBefore = null;
 
 const player = byId("rrPlayer");
 const seekInput = byId("rrSeek");
@@ -34,6 +42,10 @@ const timeLabel = byId("rrTimeLabel");
 const playToggle = byId("rrPlayToggle");
 const rateSelect = byId("rrRate");
 const volumeInput = byId("rrVolume");
+
+const fluency = createFluencyTracker();
+fluency.attachVideo(player);
+fluency.observeLongTasks();
 
 function showNotice(text, isError = false) {
   const box = byId("rrNotice");
@@ -145,6 +157,59 @@ function renderCacheStats(cache) {
   if (note && cache.root) note.textContent = "缓存目录：" + cache.root;
 }
 
+const AUTOCUT_STAGE_LABEL = {
+  queued: "排队中",
+  extracting: "抽音轨",
+  model: "准备模型",
+  analyzing: "识别战斗",
+  cutting: "无损切片",
+  uploading: "后台上传",
+  done: "已完成",
+  empty: "未检测到战斗",
+  failed: "失败",
+};
+
+function renderAutoCut(autocut) {
+  if (!autocut) return;
+  const toggle = byId("rrAutoCutToggle");
+  const modeSel = byId("rrAutoCutExportMode");
+  if (toggle && !toggle.matches(":focus")) toggle.checked = Boolean(autocut.enabled);
+  if (modeSel && !modeSel.matches(":focus") && autocut.export_mode) modeSel.value = autocut.export_mode;
+
+  const list = byId("rrAutoCutList");
+  if (!list) return;
+  list.replaceChildren();
+  const jobs = autocut.jobs || [];
+  if (!jobs.length) {
+    const li = document.createElement("li");
+    li.className = "note";
+    li.textContent = "暂无自动剪辑任务（打完一局 Evo 录屏后会自动触发）";
+    list.append(li);
+    return;
+  }
+  for (const job of jobs.slice(0, 6)) {
+    const li = document.createElement("li");
+    li.className = "rr-autocut-item" + (job.stage === "failed" ? " is-error" : "");
+    const title = document.createElement("strong");
+    title.textContent = `${job.video} · ${AUTOCUT_STAGE_LABEL[job.stage] || job.stage} (${job.percent || 0}%)`;
+    const sub = document.createElement("span");
+    sub.className = "note";
+    const parts = [];
+    if (job.tracks) {
+      parts.push(`分析轨:${job.tracks.analysis_role || job.tracks.analysis_index} → 导出轨:${job.tracks.export_role || job.tracks.export_index}`);
+    }
+    if (job.clips_count) {
+      parts.push(`片段 ${job.uploaded_count || 0}/${job.clips_count}`);
+    }
+    if (job.elapsed_s) {
+      parts.push(`${job.elapsed_s}s`);
+    }
+    sub.textContent = job.error ? `失败：${job.error}` : (parts.join(" · ") || "等待处理");
+    li.append(title, sub);
+    list.append(li);
+  }
+}
+
 function renderLogs(events = []) {
   const list = byId("rrLogList");
   list.replaceChildren();
@@ -173,6 +238,9 @@ function mediaUrlFor(roomId, clipId) {
 function syncPlayerMedia() {
   if (!session || !roomState) {
     unloadVideo();
+    return;
+  }
+  if (bgUnloaded) {
     return;
   }
   const activeId = roomState.activeClip || "";
@@ -214,6 +282,7 @@ function applyPlaybackState() {
   if (Number.isFinite(target) && Number.isFinite(player.duration) && player.duration > 0) {
     const clamped = Math.max(0, Math.min(player.duration, target));
     const drift = Math.abs((player.currentTime || 0) - clamped);
+    fluency.recordSyncDrift(drift * 1000);
     if (pb.state === "paused" ? drift > 0.04 : drift > 0.35) {
       try { player.currentTime = clamped; } catch {}
     }
@@ -228,6 +297,20 @@ function applyPlaybackState() {
 player.addEventListener("loadeddata", () => {
   if (!currentSrcClip || !roomState || currentSrcClip !== roomState.activeClip) return;
   readyClip = currentSrcClip;
+  if (bgResumeStartedAt !== null) {
+    const ttff = Math.round(performance.now() - bgResumeStartedAt);
+    bgResumeStartedAt = null;
+    if (bgSavedTime > 0 && Number.isFinite(player.duration) && bgSavedTime < player.duration) {
+      try { player.currentTime = bgSavedTime; } catch {}
+    }
+    fluency.recordUnloadCycle({
+      action: "resume",
+      resumeTtffMs: ttff,
+      memoryBeforeUnloadMb: bgPendingMemoryBefore,
+    });
+    const hint = byId("rrPolicyHint");
+    if (hint) hint.textContent = `已从轻量模式恢复（耗时 ${ttff} ms）`;
+  }
   reportClipProgress(readyClip, 1);
   applyPlaybackState();
 });
@@ -373,6 +456,7 @@ function schedulePythonSync() {
       const next = await evoPost("/review-room/api/sync", {snapshot: roomState});
       localState = next;
       renderCacheStats(next.cache);
+      renderAutoCut(next.autocut);
       renderLogs(next.events);
       reportLocalStateToRoom();
       renderRoom();
@@ -387,7 +471,13 @@ function startPollingLocal() {
       const next = await evoGet("/review-room/api/state");
       localState = next;
       renderCacheStats(next.cache);
+      renderAutoCut(next.autocut);
       renderLogs(next.events);
+      if (typeof next.bg_unload === "boolean") {
+        bgUnloadEnabled = next.bg_unload;
+        const el = byId("rrBgUnloadToggle");
+        if (el && !el.matches(":focus")) el.checked = bgUnloadEnabled;
+      }
       if (session && roomState) {
         reportLocalStateToRoom();
         renderRoom();
@@ -467,6 +557,10 @@ function connectSocket() {
     brush.disconnect();
     laser.disconnect();
     if ([CLOSE_REPLACED, CLOSE_ENDED, CLOSE_EXPIRED].includes(code)) {
+      clearTimeout(bgUnloadTimer);
+      bgUnloadTimer = null;
+      bgUnloaded = false;
+      bgResumeStartedAt = null;
       unloadVideo();
       await evoPost("/review-room/api/leave", {room: session?.room || ""}).catch(() => {});
       session = null;
@@ -623,6 +717,10 @@ byId("rrLeaveBtn").onclick = async () => {
   leaving = true;
   clearTimeout(reconnectTimer);
   clearInterval(pingTimer);
+  clearTimeout(bgUnloadTimer);
+  bgUnloadTimer = null;
+  bgUnloaded = false;
+  bgResumeStartedAt = null;
   const oldSession = session;
   // 先彻底卸载 <video> 释放 Windows 文件句柄，再通知 Python 清理缓存目录
   unloadVideo();
@@ -656,6 +754,108 @@ byId("rrClearCacheBtn").onclick = async () => {
   }
 };
 
+async function savePolicyConfig() {
+  const enabled = Boolean(byId("rrAutoCutToggle")?.checked);
+  const exportMode = byId("rrAutoCutExportMode")?.value || "mix";
+  bgUnloadEnabled = Boolean(byId("rrBgUnloadToggle")?.checked);
+  try {
+    const res = await evoPost("/review-room/api/autocut/config", {
+      enabled: enabled ? "1" : "0",
+      export_mode: exportMode,
+      bg_unload: bgUnloadEnabled ? "1" : "0",
+    });
+    renderAutoCut(res.autocut);
+    if (!bgUnloadEnabled && bgUnloaded) resumeFromBackgroundUnload();
+    showNotice("自动剪辑与轻量模式策略已更新");
+  } catch (err) {
+    showNotice(err.message, true);
+  }
+}
+
+byId("rrAutoCutToggle")?.addEventListener("change", savePolicyConfig);
+byId("rrAutoCutExportMode")?.addEventListener("change", savePolicyConfig);
+byId("rrBgUnloadToggle")?.addEventListener("change", savePolicyConfig);
+
+byId("rrAutoCutPickBtn")?.addEventListener("click", async () => {
+  try {
+    const res = await evoPost("/review-room/api/autocut/run");
+    if (res.cancelled) return;
+    renderAutoCut(res.autocut);
+    showNotice(`已加入自动剪辑队列：${res.job?.video || ""}`);
+  } catch (err) {
+    showNotice(err.message, true);
+  }
+});
+
+function scheduleBackgroundUnload() {
+  if (!bgUnloadEnabled || !session || bgUnloaded || !currentSrcClip) return;
+  clearTimeout(bgUnloadTimer);
+  bgUnloadTimer = setTimeout(async () => {
+    bgUnloadTimer = null;
+    if (!bgUnloadEnabled || !session || bgUnloaded || !currentSrcClip) return;
+    if (!document.hidden && document.hasFocus()) return;
+    bgSavedTime = Number.isFinite(player.currentTime) ? player.currentTime : 0;
+    const before = await evoGet("/review-room/api/metrics").catch(() => null);
+    bgPendingMemoryBefore = before?.memory?.webview2_mb ?? null;
+    bgUnloaded = true;
+    unloadVideo();
+    byId("rrEmptyTitle").textContent = "已切入后台轻量模式（视频已卸载）";
+    byId("rrEmptyHint").textContent = "切回窗口后自动秒级恢复当前进度，WebSocket 房间同步保持在线。";
+    const hint = byId("rrPolicyHint");
+    if (hint) hint.textContent = "后台轻量模式生效中 · 视频解码器已释放";
+    setTimeout(async () => {
+      if (!bgUnloaded) return;
+      const after = await evoGet("/review-room/api/metrics").catch(() => null);
+      fluency.recordUnloadCycle({
+        action: "unload",
+        memoryBeforeUnloadMb: bgPendingMemoryBefore,
+        memoryAfterUnloadMb: after?.memory?.webview2_mb ?? null,
+      });
+    }, 1500);
+  }, BG_UNLOAD_DELAY_MS);
+}
+
+function resumeFromBackgroundUnload() {
+  clearTimeout(bgUnloadTimer);
+  bgUnloadTimer = null;
+  if (!bgUnloaded) return;
+  bgUnloaded = false;
+  bgResumeStartedAt = performance.now();
+  syncPlayerMedia();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) scheduleBackgroundUnload();
+  else resumeFromBackgroundUnload();
+});
+window.addEventListener("blur", scheduleBackgroundUnload);
+window.addEventListener("focus", resumeFromBackgroundUnload);
+
+byId("rrExportMetricsBtn")?.addEventListener("click", async () => {
+  try {
+    const serverMetrics = await evoGet("/review-room/api/metrics");
+    const report = fluency.snapshot({
+      buildTag: root.dataset.buildTag || "",
+      inRoom: Boolean(session),
+      bgUnloadEnabled,
+      backend: serverMetrics,
+    });
+    const blob = new Blob([JSON.stringify(report, null, 2)], {type: "application/json"});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `evo-review-fluency-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    const wvMb = serverMetrics?.memory?.webview2_mb ?? 0;
+    const p99 = report.frameIntervalMs?.p99 ?? 0;
+    const dropped = report.playbackQuality?.droppedVideoFrames ?? 0;
+    showNotice(`已导出流畅度诊断（WebView2 ${wvMb} MB · 帧间隔 P99 ${p99} ms · 丢帧 ${dropped}）`);
+  } catch (err) {
+    showNotice(err.message, true);
+  }
+});
+
 playToggle.onclick = () => {
   if (!roomState?.playback) return;
   const cmd = roomState.playback.state === "playing" ? "pause" : "play";
@@ -683,7 +883,13 @@ async function boot() {
     const state = await evoGet("/review-room/api/state");
     localState = state;
     renderCacheStats(state.cache);
+    renderAutoCut(state.autocut);
     renderLogs(state.events);
+    if (typeof state.bg_unload === "boolean") {
+      bgUnloadEnabled = state.bg_unload;
+      const el = byId("rrBgUnloadToggle");
+      if (el) el.checked = bgUnloadEnabled;
+    }
     if (state.session) {
       session = state.session;
       renderRoom();

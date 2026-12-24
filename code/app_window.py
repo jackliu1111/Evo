@@ -41,6 +41,11 @@ def _is_watch_url(url):
     return "/watch" in path or path.rstrip("/") == "/esports/streamers"
 
 
+def _is_live_room_url(url):
+    path = (urlsplit(str(url or "")).path or "").lower().rstrip("/")
+    return path == "/review-room" or path.startswith("/review-room/")
+
+
 class WebView2InitError(RuntimeError):
     """WebView2 内核初始化失败或超时，需要关闭黑屏窗体并由托盘进程自愈或兜底。"""
 
@@ -126,6 +131,7 @@ class WindowApi:
         self._fullscreen_hooked = False
         self._resource_hooks_detached = False
         self._memory_low = None
+        self._window_inactive = False
         self._synced_window_state = None
         self._memory_target_unsupported = False
         self._suspend_timer = None
@@ -362,7 +368,7 @@ class WindowApi:
         if core is None:
             return
         url = str(getattr(core, "Source", "") or "")
-        if _is_watch_url(url) or bool(getattr(core, "IsDocumentPlayingAudio", False)):
+        if _is_watch_url(url) or _is_live_room_url(url) or bool(getattr(core, "IsDocumentPlayingAudio", False)):
             return
         if self._suspended or bool(getattr(core, "IsSuspended", False)):
             self._suspended = True
@@ -417,28 +423,35 @@ class WindowApi:
         else:
             self._restore_wv_visible(wv)
 
-    def _sync_memory_target(self, core=None):
-        """最小化时切换低内存水位并延迟条件挂起非直播页 还原时取消挂起并恢复。在窗口线程里调。"""
+    def _sync_memory_target(self, core=None, *, force=False):
+        """最小化或切出后台失焦时切换低内存水位；最小化时按条件延迟挂起非直播/非复盘房页，还原时恢复。在窗口线程里调。"""
         form = self._form()
         if getattr(form, "IsDisposed", False) or getattr(form, "Disposing", False):
             return
         state = getattr(form, "WindowState", None)
-        if core is None and self._synced_window_state is not None and state == self._synced_window_state:
+        from System.Windows.Forms import FormWindowState
+
+        minimized = state == FormWindowState.Minimized
+        low = minimized or self._window_inactive
+        if (
+            core is None
+            and not force
+            and self._synced_window_state is not None
+            and state == self._synced_window_state
+            and self._memory_low is low
+        ):
             return
         browser = getattr(form, "browser", None)
         wv = getattr(browser, "webview", None)
         core = core or getattr(wv, "CoreWebView2", None)
         if core is None:
             return
-        from System.Windows.Forms import FormWindowState
-
-        low = state == FormWindowState.Minimized
         if not self._memory_target_unsupported:
             try:
                 from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel
 
                 if self._memory_low is not low:
-                    # 此处有意为之 内存水位与条件挂起解耦 直播与有声页仅降水位不挂起
+                    # 此处有意为之 内存水位与条件挂起解耦 直播、复盘房与有声页仅降水位不挂起
                     core.MemoryUsageTargetLevel = (
                         CoreWebView2MemoryUsageTargetLevel.Low if low else CoreWebView2MemoryUsageTargetLevel.Normal
                     )
@@ -447,13 +460,21 @@ class WindowApi:
                 self._memory_target_unsupported = True
                 logging.getLogger("evo").info("WebView2 不支持低内存水位切换，已跳过：%s", e)
         self._synced_window_state = state
-        if low:
+        if minimized:
             self._schedule_suspend()
         else:
             self._resume_if_suspended(core)
 
     def _on_resize(self, _sender, _args):
         self._sync_memory_target()
+
+    def _on_deactivate(self, _sender, _args):
+        self._window_inactive = True
+        self._sync_memory_target(force=True)
+
+    def _on_activated(self, _sender, _args):
+        self._window_inactive = False
+        self._sync_memory_target(force=True)
 
     def _cancel_watchdog(self):
         with self._init_lock:
@@ -831,6 +852,8 @@ def run(url, focus=None, runtime_path=None):
             form.browser.webview.NavigationCompleted += api._on_navigation_completed
         form.browser.webview.CoreWebView2InitializationCompleted += api._on_core_ready
         form.Resize += api._on_resize
+        form.Deactivate += api._on_deactivate
+        form.Activated += api._on_activated
         try:
             api._splash = splash.Splash(form, theme)
         except Exception:  # noqa: BLE001 画不了就算了 照旧是底色
