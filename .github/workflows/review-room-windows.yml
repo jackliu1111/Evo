@@ -6,10 +6,14 @@ on:
       - feat/review-room
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   windows-review-room:
-    name: Windows NTFS cache, Range, AutoCut & WebView2 tests
+    name: Windows Review Room, Evo Regression & Hygiene Tests
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout branch
         uses: actions/checkout@v4
@@ -33,8 +37,17 @@ jobs:
       - name: Run M2/M3 AutoCut, AudioTrack, Mel, WebView2 & Metrics tests
         run: python tests/test_review_room_autocut.py
 
-      - name: Run JS unit tests (invitation parser & fluency metrics)
-        run: node --test tests/test_review_room_invitation.mjs tests/test_review_room_metrics.mjs
+      - name: Run Evo sidebar regression tests
+        run: python tests/test_side.py
+
+      - name: Run Evo updater regression tests
+        run: python tests/test_updater.py
+
+      - name: Run tools encoding tests
+        run: python tests/test_tools_encoding.py
+
+      - name: Run JS unit tests (invitation, metrics & playback protocol)
+        run: node --test tests/test_review_room_invitation.mjs tests/test_review_room_metrics.mjs tests/test_review_room_protocol.mjs
 
       - name: Run Evo CI hygiene checks
         run: |
@@ -42,5 +55,5 @@ jobs:
           python .github/scripts/ci_checks.py tester-isolation
           python .github/scripts/ci_checks.py supply-chain
 
-      - name: Compile check all modified Python modules
-        run: python -m py_compile code/review_room_cache.py code/review_room_client.py code/review_room_autocut.py code/panel_review_room.py code/panel_app.py code/panel_common.py code/panel_update.py code/evo_app.py code/match_recording.py code/app_window.py
+      - name: Compile check all modified Python modules & scripts
+        run: python -m py_compile code/review_room_cache.py code/review_room_client.py code/review_room_autocut.py code/panel_review_room.py code/panel_app.py code/panel_common.py code/panel_update.py code/evo_app.py code/match_recording.py code/app_window.py scripts/review_room_pair_peer.py tests/test_side.py tests/test_updater.py tests/test_review_room.py tests/test_review_room_autocut.py

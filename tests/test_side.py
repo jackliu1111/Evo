@@ -1,6 +1,6 @@
 """Evo 窗口左边的侧边栏（_side.html、base.html，2026-11-19 用户要求，代替原来顶部那一行）。不用截图，不开浏览器（Flask 自带的测试客户端）。
 
-- 每一页都有侧边栏：EVO 标志、导航（总览、战绩、录像、数据、开箱、电竞、工具、反馈、设置）、「Evo 占用」、展开 / 收起按钮
+- 每一页都有侧边栏：EVO 标志、导航（总览、战绩、录像、复盘、数据、开箱、电竞、工具、反馈、设置）、「Evo 占用」、展开 / 收起按钮
 - 「赛季」页 2026-12-03 并进数据页（数据页最上面的「赛季」标签）：侧边栏里没有「赛季」，在赛季页时「数据」算选中（"当前一组"）；
   赛季倒计时同一天从侧边栏挪到总览页（给侧边栏的赞助位腾地方）
 - 导航每一项有图标和文字；这一页的那一项写着 aria-current，垫着底色（nav-pill）
@@ -35,7 +35,7 @@ import watch_proxy
 
 ROOT = Path(__file__).resolve().parent.parent
 FOLDER = Path(tempfile.mkdtemp(prefix="evo-side-", dir=storage.DB_PATH.parent.parent))
-PAGES = {"/": "总览", "/matches": "战绩", "/recordings": "录像", "/stats": "数据", "/packs": "开箱",
+PAGES = {"/": "总览", "/matches": "战绩", "/recordings": "录像", "/review-room": "复盘", "/stats": "数据", "/packs": "开箱",
          "/esports": "电竞", "/tools": "工具", "/feedback": "反馈", "/settings": "设置"}
 
 
@@ -69,7 +69,7 @@ def main():
         for s in sides.values())
     nav = re.findall(r'<nav class="nav".*?</nav>', sides["/"], re.S)[0]
     links = re.findall(r"<a .*?</a>", nav, re.S)
-    out["导航按总览、战绩、录像、数据、开箱、电竞、工具、反馈、设置排序，每一项一个图标"] = (
+    out["导航按总览、战绩、录像、复盘、数据、开箱、电竞、工具、反馈、设置排序，每一项一个图标"] = (
         text(nav).replace("开箱 测试", "开箱").split() == list(PAGES.values()) and all('class="nav-icon"' in a for a in links))
     css = panel_css(lambda name: client.get(f"/static/{name}").get_data(as_text=True))
     out["开箱入口有图标和页面样式，组队大厅路由和评分卡样式已移除"] = (
@@ -105,14 +105,14 @@ def main():
 
     came = client.get("/", headers={"Referer": "http://localhost/settings"}).get_data(as_text=True)
     same = client.get("/", headers={"Referer": "http://localhost/"}).get_data(as_text=True)
-    out["从设置回总览时底色跨 8 项滑动，同一页不滑"] = (
-        re.search(r'class="nav-pill slide" data-shift="8"', came) is not None
+    out["从设置回总览时底色跨 9 项滑动，同一页不滑"] = (
+        re.search(r'class="nav-pill slide" data-shift="9"', came) is not None
         and "nav-pill slide" not in same and "getBoundingClientRect().top - here.getBoundingClientRect().top" in came)
     fixed = re.findall(r'<div class="nav-fixed">(.*?)</div>', nav, re.S)
     main = re.findall(r'<div class="nav-main">(.*?)</div>', nav, re.S)
     out["「反馈」「设置」在不滚动的 nav-fixed 里，别的几项在会滚的 nav-main 里（2026-12-11：窗口矮时不再被挤掉）"] = (
         len(fixed) == 1 and text(fixed[0]).split() == ["反馈", "设置"]
-        and len(main) == 1 and "反馈" not in text(main[0]) and "设置" not in text(main[0])
+        and len(main) == 1 and "复盘" in text(main[0]) and "反馈" not in text(main[0]) and "设置" not in text(main[0])
         and 'main.classList.toggle("more-below"' in came)
 
     home = pages["/"]

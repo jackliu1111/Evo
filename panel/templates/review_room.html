@@ -117,6 +117,7 @@
         <div class="rr-controls" id="rrControls">
           <div class="rr-seek-row">
             <button type="button" class="btn" id="rrPlayToggle">播放</button>
+            <button type="button" class="btn" id="rrForcePlayBtn" hidden>直接开播</button>
             <input type="range" id="rrSeek" min="0" max="1000" value="0" step="1" aria-label="播放进度">
             <span class="rr-time" id="rrTimeLabel">0:00 / 0:00</span>
           </div>
@@ -127,6 +128,7 @@
               <select id="rrRate" aria-label="播放倍速">
                 <option value="0.25">0.25x</option>
                 <option value="0.5">0.5x</option>
+                <option value="0.75">0.75x</option>
                 <option value="1" selected>1x</option>
                 <option value="1.5">1.5x</option>
                 <option value="2">2x</option>

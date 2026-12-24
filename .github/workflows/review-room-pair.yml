@@ -1,0 +1,83 @@
+name: Review Room Cloud-Local Pair
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Peer mode: create a room for local PC to join, or join an existing local room"
+        required: true
+        default: "create"
+        type: choice
+        options:
+          - create
+          - join
+      room_id:
+        description: "Existing room ID (required when mode is join)"
+        required: false
+        default: ""
+        type: string
+      room_pass:
+        description: "Existing room passphrase (required when mode is join)"
+        required: false
+        default: ""
+        type: string
+      duration_seconds:
+        description: "Maximum wait time in seconds for bidirectional pair verification"
+        required: false
+        default: "180"
+        type: string
+      clip_seconds:
+        description: "Synthetic multi-chunk H.264 MP4 duration in seconds"
+        required: false
+        default: "8"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  cloud-pair-peer:
+    name: Cloud Pair Peer (${{ inputs.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Ensure FFmpeg is available
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 2
+
+      - name: Validate secrets and run Review Room pair peer
+        env:
+          REVIEW_ROOM_SERVER_URL: ${{ secrets.REVIEW_ROOM_SERVER_URL }}
+          REVIEW_ROOM_CREATE_KEY: ${{ secrets.REVIEW_ROOM_CREATE_KEY }}
+          PAIR_MODE: ${{ inputs.mode }}
+          PAIR_ROOM_ID: ${{ inputs.room_id }}
+          PAIR_ROOM_PASS: ${{ inputs.room_pass }}
+          PAIR_DURATION_SECONDS: ${{ inputs.duration_seconds }}
+          PAIR_CLIP_SECONDS: ${{ inputs.clip_seconds }}
+        run: |
+          if [ -z "$REVIEW_ROOM_SERVER_URL" ]; then
+            echo "::error::Secret REVIEW_ROOM_SERVER_URL is not configured in repository/environment secrets."
+            exit 1
+          fi
+          if [ "$PAIR_MODE" = "join" ] && { [ -z "$PAIR_ROOM_ID" ] || [ -z "$PAIR_ROOM_PASS" ]; }; then
+            echo "::error::join mode requires both room_id and room_pass workflow inputs."
+            exit 1
+          fi
+          python scripts/review_room_pair_peer.py \
+            --mode "$PAIR_MODE" \
+            --room-id "$PAIR_ROOM_ID" \
+            --room-pass "$PAIR_ROOM_PASS" \
+            --duration-seconds "${PAIR_DURATION_SECONDS:-180}" \
+            --clip-seconds "${PAIR_CLIP_SECONDS:-8}" \
+            --nickname "GitHub-CloudPeer"

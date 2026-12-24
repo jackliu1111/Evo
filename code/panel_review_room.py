@@ -440,22 +440,28 @@ def api_pick_upload():
     else:
         paths = _pick_video_files_native()
     if not paths:
-        return jsonify(ok=True, cancelled=True, results=[], **svc.state_view())
+        return jsonify(ok=True, cancelled=True, queued=[], results=[], errors=[], **svc.state_view())
+    sync_mode = request.form.get("sync") == "1"
+    queued = []
     results = []
     errors = []
     for p in paths:
         try:
-            res = svc.upload_local_file(p)
-            results.append(res)
+            if sync_mode:
+                results.append(svc.upload_local_file(p))
+            else:
+                queued.append(svc.enqueue_local_upload(p))
         except Exception as exc:
             errors.append(f"{Path(p).name}：{exc}")
+    has_any = bool(results or queued)
     return jsonify(
-        ok=not errors or bool(results),
+        ok=not errors or has_any,
         cancelled=False,
+        queued=queued,
         results=results,
         errors=errors,
         **svc.state_view(),
-    ), (200 if results or not errors else 400)
+    ), (200 if has_any or not errors else 400)
 
 
 @bp.post("/review-room/api/leave")

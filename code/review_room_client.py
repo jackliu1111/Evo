@@ -313,9 +313,12 @@ class ReviewRoomService:
         self._inflight_downloads: set[tuple[str, str, int]] = set()
         self._inflight_uploads: set[tuple[str, str, int, int]] = set()
         self._uploaded_chunks: dict[tuple[str, int], set[int]] = {}
+        self._deferred_409: dict[str, int] = {"upload": 0, "download": 0}
+        self._job_seq = 0
         self._events: list[dict] = []
         self._dl_pool = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_DOWNLOAD_WORKERS, thread_name_prefix="rr-dl")
         self._ul_pool = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_UPLOAD_WORKERS, thread_name_prefix="rr-ul")
+        self._reg_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="rr-reg")
         self._active_futures: set[concurrent.futures.Future] = set()
 
     def _note(self, level: str, message: str) -> None:
@@ -359,6 +362,7 @@ class ReviewRoomService:
                 self._inflight_downloads.clear()
                 self._inflight_uploads.clear()
                 self._uploaded_chunks.clear()
+                self._deferred_409 = {"upload": 0, "download": 0}
             self._session = {
                 "server_url": server_url,
                 "room": room_id,
@@ -400,6 +404,7 @@ class ReviewRoomService:
             self._inflight_downloads.clear()
             self._inflight_uploads.clear()
             self._uploaded_chunks.clear()
+            self._deferred_409 = {"upload": 0, "download": 0}
         self._wait_inflight(timeout=8.0)
         cleared = {"room_id": target_room, "freed_bytes": 0, "errors": []}
         if target_room:
@@ -418,27 +423,103 @@ class ReviewRoomService:
         with self._lock:
             self._active_futures.discard(fut)
 
-    def upload_local_file(self, file_path: Path | str) -> dict:
-        """在当前房间登记本地视频并挂载源文件供后台分片上传。"""
+    def _next_job_id_locked(self, filename: str) -> str:
+        self._job_seq += 1
+        return f"ul-{int(time.time() * 1000)}-{self._job_seq}-{filename}"
+
+    def enqueue_local_upload(self, file_path: Path | str) -> dict:
+        """立即校验会话与本地文件并入队后台哈希/登记，不阻塞调用线程（如 Flask 请求）。"""
         with self._lock:
             if not self._session:
                 raise RuntimeError("尚未加入复盘房")
-            sess = dict(self._session)
-            cancel = self._cancel
         fpath = Path(file_path).resolve()
-        ffmpeg_path = self._ffmpeg_finder() if callable(self._ffmpeg_finder) else None
-        meta = probe_video_metadata(fpath, ffmpeg_path=ffmpeg_path)
-        job_id = f"ul-{int(time.time() * 1000)}-{fpath.name}"
+        if not fpath.is_file():
+            raise ValueError("视频文件不存在")
+        if fpath.suffix.lower() not in ALLOWED_MEDIA_EXTS:
+            raise ValueError("仅支持 .mp4、.webm 和 .mkv 视频文件")
+        size = fpath.stat().st_size
+        if size <= 0:
+            raise ValueError("视频文件为空")
+        if size > MAX_CLIP_BYTES:
+            raise ValueError("单个复盘片段不能超过 2 GB")
         with self._lock:
-            self._upload_jobs[job_id] = {
+            if not self._session:
+                raise RuntimeError("尚未加入复盘房")
+            expected_room = self._session["room"]
+            cancel = self._cancel
+            job_id = self._next_job_id_locked(fpath.name)
+            job = {
                 "id": job_id,
                 "name": fpath.name,
-                "size": meta["size"],
+                "size": size,
                 "stage": "hashing",
                 "error": "",
             }
+            self._upload_jobs[job_id] = dict(job)
+
+        def _run_background() -> None:
+            if cancel.is_set():
+                return
+            try:
+                self.upload_local_file(
+                    fpath,
+                    existing_job_id=job_id,
+                    _expected_room=expected_room,
+                    _cancel=cancel,
+                )
+            except Exception:
+                # 失败状态和日志已在 upload_local_file 内写入 _upload_jobs / _events
+                pass
+
+        fut = self._reg_pool.submit(_run_background)
+        self._track_future(fut)
+        return {**job, "local_path": str(fpath)}
+
+    def upload_local_file(
+        self,
+        file_path: Path | str,
+        *,
+        existing_job_id: str | None = None,
+        _expected_room: str | None = None,
+        _cancel: threading.Event | None = None,
+    ) -> dict:
+        """在当前房间登记本地视频并挂载源文件；等待房间快照下发 uploadFocus 后再开始分片 PUT。"""
+        with self._lock:
+            if not self._session:
+                raise RuntimeError("尚未加入复盘房")
+            if _expected_room and self._session["room"] != _expected_room:
+                return {"clip": None, "skipped": True}
+            sess = dict(self._session)
+            cancel = _cancel or self._cancel
+        fpath = Path(file_path).resolve()
+        ffmpeg_path = self._ffmpeg_finder() if callable(self._ffmpeg_finder) else None
+
+        job_id = existing_job_id
+        if job_id is None:
+            meta = probe_video_metadata(fpath, ffmpeg_path=ffmpeg_path)
+            with self._lock:
+                job_id = self._next_job_id_locked(fpath.name)
+                self._upload_jobs[job_id] = {
+                    "id": job_id,
+                    "name": fpath.name,
+                    "size": meta["size"],
+                    "stage": "hashing",
+                    "error": "",
+                }
+        else:
+            meta = None
+
         try:
+            if cancel.is_set():
+                raise RuntimeError("上传任务已取消")
+            if meta is None:
+                meta = probe_video_metadata(fpath, ffmpeg_path=ffmpeg_path)
+                with self._lock:
+                    if job_id in self._upload_jobs:
+                        self._upload_jobs[job_id]["size"] = meta["size"]
             fingerprint = compute_fingerprint(fpath, cancel=cancel)
+            if cancel.is_set():
+                raise RuntimeError("上传任务已取消")
             url = f"{sess['server_url']}/api/rooms/{sess['room']}/clips"
             _, clip = _http_json(
                 url,
@@ -450,7 +531,7 @@ class ReviewRoomService:
                 raise RuntimeError("服务端未返回有效片段编号")
             clip_id = sanitize_id(clip["id"], "clip_id")
             with self._lock:
-                if not self._session or self._session["room"] != sess["room"]:
+                if cancel.is_set() or not self._session or self._session["room"] != sess["room"]:
                     return {"clip": clip, "skipped": True}
                 self._local_files[clip_id] = fpath
                 self._clips_by_id[clip_id] = clip
@@ -462,20 +543,22 @@ class ReviewRoomService:
                     "stage": "uploading",
                     "error": "",
                 }
-            self._note("info", f"已登记上传片段 {fpath.name}（{clip_id}）")
-            # 立即调度一次上传（不等待下一次 WS 快照）
-            self._schedule_uploads(sess, clip)
-            return {"clip": clip, "local_path": str(fpath)}
+            self._note("info", f"已登记上传片段 {fpath.name}（{clip_id}），等待服务端分配上传焦点")
+            # 不在此处抢跑 PUT：服务端带 fingerprint 登记时 HasSource=false，须待前端 WS 上报
+            # upload_sources 并经 sync_snapshot 获得 uploadFocus/parallelUploads 后再调度分片上传。
+            return {"clip": clip, "local_path": str(fpath), "job_id": job_id}
         except Exception as exc:
             with self._lock:
-                if job_id in self._upload_jobs:
+                same_room = bool(self._session and self._session["room"] == sess["room"])
+                if same_room and job_id in self._upload_jobs:
                     self._upload_jobs[job_id]["stage"] = "failed"
                     self._upload_jobs[job_id]["error"] = str(exc)
-            self._note("error", f"上传登记失败（{fpath.name}）：{exc}")
+            if not cancel.is_set():
+                self._note("error", f"上传登记失败（{fpath.name}）：{exc}")
             raise
 
     def sync_snapshot(self, snapshot: dict) -> dict:
-        """同步来自房间 WebSocket 的最新快照，驱动后台分片上传和下载。"""
+        """同步来自房间 WebSocket 的最新快照，严格按服务端焦点车道驱动后台分片上传和下载。"""
         with self._lock:
             if not self._session:
                 return self.state_view()
@@ -486,42 +569,75 @@ class ReviewRoomService:
             self._active_clip = active_clip
             known_ids: set[str] = set()
             clip_map: dict[str, dict] = {}
+            clip_gens: dict[str, int] = {}
             for c in clips:
                 cid = str(c.get("id") or "")
                 if not cid:
                     continue
                 known_ids.add(cid)
                 clip_map[cid] = c
+                clip_gens[cid] = int(c.get("cloudGen") or 0)
             # 清理房间中已被删除的片段缓存
             for old_id in list(self._clips_by_id.keys()):
                 if old_id not in known_ids:
                     self._local_files.pop(old_id, None)
                     self._download_state.pop(old_id, None)
                     self.cache.remove_clip(room_id, old_id)
+            # 清理已删除片段或旧 cloudGen 的已上传分片记录，允许新代次重新上传
+            for key in list(self._uploaded_chunks.keys()):
+                k_cid, k_gen = key
+                if k_cid not in known_ids or clip_gens.get(k_cid) != k_gen:
+                    self._uploaded_chunks.pop(key, None)
             self._clips_by_id = clip_map
 
+            # 同步更新上传任务完成状态
+            for job in self._upload_jobs.values():
+                jcid = job.get("clip_id")
+                if not jcid or job.get("stage") == "failed":
+                    continue
+                clip = clip_map.get(jcid)
+                if not clip:
+                    continue
+                ready = clip.get("ready") or []
+                if ready and all(ready) and not clip.get("cloudPurged"):
+                    job["stage"] = "done"
+                elif not clip.get("cloudPurged") and any(not r for r in ready):
+                    job["stage"] = "uploading"
+
             upload_lanes = []
-            if snapshot.get("uploadFocus"):
+            if snapshot.get("uploadFocus") and not snapshot.get("drainUpload"):
                 upload_lanes.append(str(snapshot["uploadFocus"]))
             for cid in snapshot.get("parallelUploads") or []:
                 if cid and str(cid) not in upload_lanes:
                     upload_lanes.append(str(cid))
 
+            has_download_focus = ("downloadFocus" in snapshot) or ("parallelDownloads" in snapshot)
             download_lanes = []
-            if active_clip and active_clip in clip_map:
-                download_lanes.append(active_clip)
-            if snapshot.get("downloadFocus") and str(snapshot["downloadFocus"]) not in download_lanes:
-                download_lanes.append(str(snapshot["downloadFocus"]))
-            for cid in snapshot.get("parallelDownloads") or []:
-                if cid and str(cid) not in download_lanes:
-                    download_lanes.append(str(cid))
-            # 顺带排队其余已就绪的服务器片段
-            for cid in clip_map:
-                if cid not in download_lanes:
-                    download_lanes.append(cid)
+            if has_download_focus:
+                if snapshot.get("downloadFocus") and not snapshot.get("drainDownload"):
+                    download_lanes.append(str(snapshot["downloadFocus"]))
+                for cid in snapshot.get("parallelDownloads") or []:
+                    if cid and str(cid) not in download_lanes:
+                        download_lanes.append(str(cid))
+            else:
+                # 仅兼容未携带焦点字段的极简快照
+                if active_clip and active_clip in clip_map:
+                    download_lanes.append(active_clip)
+                elif len(clip_map) == 1:
+                    download_lanes.extend(clip_map.keys())
 
-            to_upload = [clip_map[cid] for cid in upload_lanes if cid in clip_map and cid in self._local_files]
-            to_download = [clip_map[cid] for cid in download_lanes if cid in clip_map and cid not in self._local_files]
+            to_upload = [
+                clip_map[cid]
+                for cid in upload_lanes
+                if cid in clip_map
+                and cid in self._local_files
+                and (not clip_map[cid].get("sender") or clip_map[cid].get("sender") == sess["member"])
+            ]
+            to_download = [
+                clip_map[cid]
+                for cid in download_lanes
+                if cid in clip_map and cid not in self._local_files
+            ]
 
         for clip in to_upload:
             self._schedule_uploads(sess, clip)
@@ -534,6 +650,8 @@ class ReviewRoomService:
             return
         cid = str(clip.get("id") or "")
         ready = clip.get("ready") or []
+        prefer_direct = bool(clip.get("preferDirect"))
+        relay_needed = clip.get("relayNeeded") or []
         gen = int(clip.get("cloudGen") or 0)
         with self._lock:
             fpath = self._local_files.get(cid)
@@ -543,6 +661,8 @@ class ReviewRoomService:
             missing = []
             for idx, is_ready in enumerate(ready):
                 if is_ready or idx in done_set:
+                    continue
+                if prefer_direct and (idx >= len(relay_needed) or not relay_needed[idx]):
                     continue
                 key = (sess["room"], cid, gen, idx)
                 if key in self._inflight_uploads:
@@ -583,10 +703,20 @@ class ReviewRoomService:
                     with urllib.request.urlopen(req, timeout=CHUNK_TIMEOUT_SECONDS) as resp:
                         if 200 <= resp.status < 300:
                             with self._lock:
-                                self._uploaded_chunks.setdefault((cid, gen), set()).add(index)
+                                cur = self._clips_by_id.get(cid)
+                                cur_gen = int(cur.get("cloudGen") or 0) if cur else gen
+                                if cur_gen == gen:
+                                    self._uploaded_chunks.setdefault((cid, gen), set()).add(index)
                             return
                 except urllib.error.HTTPError as exc:
-                    if exc.code in (400, 401, 403, 404, 409, 413, 507):
+                    if exc.code == 409:
+                        # 焦点切换/代次变化/分片并发占用属于瞬态冲突：静默让出并释放 in-flight，
+                        # 等下一次 sync_snapshot 重新调度，绝不记为永久失败或刷错误日志。
+                        with self._lock:
+                            self._deferred_409["upload"] += 1
+                        log.debug("复盘房：上传分片 %s#%d 暂缓（HTTP 409）", cid, index)
+                        return
+                    if exc.code in (400, 401, 403, 404, 413, 507):
                         self._note("error", f"上传分片 {cid}#{index} 被拒（HTTP {exc.code}）")
                         return
                     if attempt + 1 >= MAX_CHUNK_RETRIES:
@@ -684,6 +814,12 @@ class ReviewRoomService:
                         }
                     return
                 except urllib.error.HTTPError as exc:
+                    if exc.code == 409:
+                        # 下载焦点切换属于瞬态冲突：不写永久 error、不刷错误日志，释放 in-flight 待下次快照重试。
+                        with self._lock:
+                            self._deferred_409["download"] += 1
+                        log.debug("复盘房：下载分片 %s#%d 暂缓（HTTP 409）", cid, index)
+                        return
                     if exc.code in (401, 403, 404, 410):
                         with self._lock:
                             if cid in self._download_state:
@@ -727,13 +863,16 @@ class ReviewRoomService:
                 clip = self._clips_by_id.get(cid)
                 sz = int(clip["size"]) if clip and clip.get("size") else 0
                 downloads[cid] = {"received": sz, "size": sz, "progress": 1.0, "complete": True, "local": True, "error": ""}
-            uploads = list(self._upload_jobs.values())[-12:]
+            uploads = [dict(j) for j in list(self._upload_jobs.values())[-12:]]
             events = list(self._events[-20:])
+            diagnostics = {"deferred_409": dict(self._deferred_409)}
         return {
             "session": sess,
             "local_clip_ids": local_ids,
             "downloads": downloads,
             "uploads": uploads,
+            "upload_jobs": uploads,
+            "diagnostics": diagnostics,
             "events": events,
             "cache": self.cache.stats(),
         }

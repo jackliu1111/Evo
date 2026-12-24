@@ -1,0 +1,125 @@
+name: Review Room Windows Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_suffix:
+        description: "Optional artifact label suffix (letters, digits, dash, underscore)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package-windows:
+    name: Build Private Review Room Evo.zip (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout feat/review-room
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install Evo runtime & PyInstaller build dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+
+      - name: Build Evo Windows bundle (private CI build without prebuilt dist/ffmpeg or dist/obs)
+        shell: pwsh
+        run: |
+          @'
+          import sys
+          from pathlib import Path
+
+          root = Path.cwd()
+          sys.path.insert(0, str(root / "tools"))
+          import build  # noqa: E402
+
+          # Private CI runners do not contain locally cross-compiled dist/ffmpeg or dist/obs.
+          # When those directories are absent, build Evo.exe + _internal + WebView2 bootstrapper
+          # + licenses via tools/build.py with WITH_FFMPEG = "none". Full local releases with
+          # bundled ffmpeg/OBS run tools/build_ffmpeg.py and tools/obs_lite.py before tools/build.py.
+          if not (build.FFMPEG_BUILD / "ffmpeg.exe").is_file() or not (build.OBS_BUILD / "bin" / "64bit" / "obs64.exe").is_file():
+              print("Private CI package mode: dist/ffmpeg or dist/obs not present; setting build.WITH_FFMPEG = 'none'")
+              build.WITH_FFMPEG = "none"
+          build.main()
+          '@ | python -
+
+      - name: Archive Evo-review-*.zip and compute SHA-256
+        shell: pwsh
+        env:
+          TAG_SUFFIX: ${{ inputs.tag_suffix }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          @'
+          import hashlib
+          import os
+          import re
+          import shutil
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          root = Path.cwd()
+          sys.path.insert(0, str(root / "code"))
+          from storage import APP_VERSION  # noqa: E402
+
+          dist_app = root / "dist" / "Evo"
+          if not (dist_app / "Evo.exe").is_file():
+              raise SystemExit(f"Missing built executable: {dist_app / 'Evo.exe'}")
+
+          readme = root / "release" / "使用说明.txt"
+          if readme.is_file():
+              shutil.copy2(readme, dist_app / "使用说明（先看这个）.txt")
+
+          short_sha = (os.environ.get("GIT_SHA") or "local")[:8]
+          raw_suffix = (os.environ.get("TAG_SUFFIX") or "").strip()
+          safe_suffix = re.sub(r"[^A-Za-z0-9_-]", "", raw_suffix)[:24]
+          suffix_part = f"-{safe_suffix}" if safe_suffix else ""
+          zip_name = f"Evo-review-{APP_VERSION}-{short_sha}{suffix_part}-win64.zip"
+          zip_path = root / "dist" / zip_name
+
+          with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for file_path in sorted(dist_app.rglob("*")):
+                  if file_path.is_file():
+                      arcname = Path("Evo") / file_path.relative_to(dist_app)
+                      zf.write(file_path, arcname.as_posix())
+
+          h = hashlib.sha256()
+          with open(zip_path, "rb") as fp:
+              for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                  h.update(chunk)
+          digest = h.hexdigest()
+          sha_path = zip_path.with_suffix(".zip.sha256")
+          sha_path.write_text(f"{digest}  {zip_name}\n", encoding="utf-8")
+
+          size_mb = zip_path.stat().st_size / (1024 * 1024)
+          print(f"Packaged: {zip_path.name} ({size_mb:.1f} MB)")
+          print(f"SHA-256 : {digest}")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write(f"## Private Review Room Windows Package\n\n")
+                  sf.write(f"- Artifact: `{zip_name}` ({size_mb:.1f} MB)\n")
+                  sf.write(f"- SHA-256: `{digest}`\n")
+                  sf.write("- Note: Private CI build omits unbundled `dist/ffmpeg` and `dist/obs`; install system FFmpeg or run `tools/build_ffmpeg.py` + `tools/obs_lite.py` + `tools/build.py` locally for the full recording bundle.\n")
+          '@ | python -
+
+      - name: Upload Evo-review-*.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Evo-review-windows-${{ github.run_number }}
+          path: |
+            dist/Evo-review-*.zip
+            dist/Evo-review-*.zip.sha256
+          retention-days: 14
+          if-no-files-found: error

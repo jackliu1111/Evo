@@ -55,6 +55,7 @@ import game_detect
 import mirrorchyan
 import net_route
 import panel_app
+import panel_review_room
 import storage
 import update_check
 import update_download
@@ -836,87 +837,89 @@ def panel_checks(base):
     out = {}
     token = panel_app.app.config["TOKEN"]
     client = panel_app.app.test_client()
-    with App("panel") as app:
-        good = latest_for(base, "/good.zip", Handler.files["/good.zip"], "9.9.9")
-        app_settings.set_value("update_latest", good)
-        app_settings.set_value("update_auto", True)
-        app_settings.set_value("update_dismissed", None)
-        page = client.get("/").get_data(as_text=True)
-        settings = client.get("/settings").get_data(as_text=True)
-        out['有新版本：提示条和设置页都有"立即更新"'] = ">立即更新</button>" in page and "立即更新 · " in settings
+    # 私房复盘分支默认关闭官方自动更新路由，这里仅在官方更新面板单测上下文内临时开启以隔离验证
+    with mock.patch.object(panel_review_room, "PRIVATE_DISABLE_OFFICIAL_UPDATES", False):
+        with App("panel") as app:
+            good = latest_for(base, "/good.zip", Handler.files["/good.zip"], "9.9.9")
+            app_settings.set_value("update_latest", good)
+            app_settings.set_value("update_auto", True)
+            app_settings.set_value("update_dismissed", None)
+            page = client.get("/").get_data(as_text=True)
+            settings = client.get("/settings").get_data(as_text=True)
+            out['有新版本：提示条和设置页都有"立即更新"'] = ">立即更新</button>" in page and "立即更新 · " in settings
 
-        with updater._lock:
-            updater._job.update(phase="downloading", version="9.9.9", done=2**20, total=2 * 2**20, mirror=True)
-        page, settings = client.get("/").get_data(as_text=True), client.get("/settings").get_data(as_text=True)
-        progress = client.get("/update/progress").get_json()
-        out['换到了备用线路：进度旁边写"备用线路"（只有提示条里那一份是状态消息），进度接口也说了'] = (
-            'data-progress-line role="status" aria-atomic="true">备用线路</span>' in page
-            and settings.count('role="status" aria-atomic="true">备用线路') == 1 and progress.get("mirror") is True)
-        with updater._lock:
-            updater._job.clear()
+            with updater._lock:
+                updater._job.update(phase="downloading", version="9.9.9", done=2**20, total=2 * 2**20, mirror=True)
+            page, settings = client.get("/").get_data(as_text=True), client.get("/settings").get_data(as_text=True)
+            progress = client.get("/update/progress").get_json()
+            out['换到了备用线路：进度旁边写"备用线路"（只有提示条里那一份是状态消息），进度接口也说了'] = (
+                'data-progress-line role="status" aria-atomic="true">备用线路</span>' in page
+                and settings.count('role="status" aria-atomic="true">备用线路') == 1 and progress.get("mirror") is True)
+            with updater._lock:
+                updater._job.clear()
 
-        client.post("/update/download", data={"token": token, "next": "/"})
-        wait_done(good)
-        out["进度接口：下载好以后说 ready"] = client.get("/update/progress").get_json()["phase"] == "ready"
-        page = client.get("/").get_data(as_text=True)
-        out['下载好以后：提示条有"安装并重新启动"'] = "安装并重新启动" in page and "已下载好" in page
+            client.post("/update/download", data={"token": token, "next": "/"})
+            wait_done(good)
+            out["进度接口：下载好以后说 ready"] = client.get("/update/progress").get_json()["phase"] == "ready"
+            page = client.get("/").get_data(as_text=True)
+            out['下载好以后：提示条有"安装并重新启动"'] = "安装并重新启动" in page and "已下载好" in page
 
-        app.game = True
-        page = client.get("/").get_data(as_text=True)
-        settings_page = client.get("/settings").get_data(as_text=True)
-        out["Apex 开着：按钮变灰，旁边写原因"] = (
-            'disabled aria-describedby="update-blocked-top"' in page and "Apex 正在运行" in page)
-        out["Apex 开着且已下载好：提示条和设置页带上轮询标记，游戏关掉后能自动解锁按钮"] = (
-            'data-update-poll="ready" data-update-version="9.9.9" data-update-blocked="1"' in page
-            and '<div class="update-status" data-update-poll="ready" data-update-version="9.9.9" data-update-blocked="1">' in settings_page
-            and bool(client.get("/update/progress").get_json().get("blocked")))
-        blocked = client.post("/update/install", data={"token": token, "next": "/"}, follow_redirects=True)
-        out["Apex 开着时点安装：不装，说原因"] = "Apex 正在运行" in blocked.get_data(as_text=True) and not app.quit_called.is_set()
-        app.game = False
-        unblocked_progress = client.get("/update/progress").get_json()
-        unblocked_page = client.get("/").get_data(as_text=True)
-        out["关掉 Apex 后：进度接口不再拦住，页面去掉轮询标记、按钮恢复可点"] = (
-            unblocked_progress.get("phase") == "ready" and not unblocked_progress.get("blocked")
-            and 'data-update-blocked="1"' not in unblocked_page
-            and 'disabled aria-describedby="update-blocked-top"' not in unblocked_page)
+            app.game = True
+            page = client.get("/").get_data(as_text=True)
+            settings_page = client.get("/settings").get_data(as_text=True)
+            out["Apex 开着：按钮变灰，旁边写原因"] = (
+                'disabled aria-describedby="update-blocked-top"' in page and "Apex 正在运行" in page)
+            out["Apex 开着且已下载好：提示条和设置页带上轮询标记，游戏关掉后能自动解锁按钮"] = (
+                'data-update-poll="ready" data-update-version="9.9.9" data-update-blocked="1"' in page
+                and '<div class="update-status" data-update-poll="ready" data-update-version="9.9.9" data-update-blocked="1">' in settings_page
+                and bool(client.get("/update/progress").get_json().get("blocked")))
+            blocked = client.post("/update/install", data={"token": token, "next": "/"}, follow_redirects=True)
+            out["Apex 开着时点安装：不装，说原因"] = "Apex 正在运行" in blocked.get_data(as_text=True) and not app.quit_called.is_set()
+            app.game = False
+            unblocked_progress = client.get("/update/progress").get_json()
+            unblocked_page = client.get("/").get_data(as_text=True)
+            out["关掉 Apex 后：进度接口不再拦住，页面去掉轮询标记、按钮恢复可点"] = (
+                unblocked_progress.get("phase") == "ready" and not unblocked_progress.get("blocked")
+                and 'data-update-blocked="1"' not in unblocked_page
+                and 'disabled aria-describedby="update-blocked-top"' not in unblocked_page)
 
-        with mock.patch.object(updater, "_launch_installer", lambda _v: None):
-            done = client.post("/update/install", data={"token": token, "next": "/"}, follow_redirects=True)
-        text = done.get_data(as_text=True)
-        out['点安装：说"正在安装"，1 秒后让托盘程序退出'] = (
-            "正在安装 9.9.9" in text and app.quit_called.wait(3)
-            and client.get("/update/progress").get_json()["phase"] == "installing")
+            with mock.patch.object(updater, "_launch_installer", lambda _v: None):
+                done = client.post("/update/install", data={"token": token, "next": "/"}, follow_redirects=True)
+            text = done.get_data(as_text=True)
+            out['点安装：说"正在安装"，1 秒后让托盘程序退出'] = (
+                "正在安装 9.9.9" in text and app.quit_called.wait(3)
+                and client.get("/update/progress").get_json()["phase"] == "installing")
 
-        with updater._lock:
-            install_task = updater._task
-        updater.start_download(good, "global")
-        with updater._lock:
-            installing_untouched = updater._task is install_task and updater._job.get("phase") == "installing"
-        out["正在安装时点立即更新：什么也不做"] = installing_untouched
+            with updater._lock:
+                install_task = updater._task
+            updater.start_download(good, "global")
+            with updater._lock:
+                installing_untouched = updater._task is install_task and updater._job.get("phase") == "installing"
+            out["正在安装时点立即更新：什么也不做"] = installing_untouched
 
-        out["没有口令不能下载、安装"] = (client.post("/update/download", data={"next": "/"}).status_code == 403
-                                 and client.post("/update/install", data={"next": "/"}).status_code == 403)
+            out["没有口令不能下载、安装"] = (client.post("/update/download", data={"next": "/"}).status_code == 403
+                                     and client.post("/update/install", data={"next": "/"}).status_code == 403)
 
-        # 2026-12-06 玩家反馈：检查更新那条提示写"点「下载」去官网下载"，可页面上没有叫"下载"的按钮
-        # （能一键更新时是"立即更新"，不能一键更新时是"去官网下载"），照着点不到。
-        # 现在不点名，指到「更新」一栏，并把官网地址写出来（和页面上的"去官网下载"同一个地址）；
-        # 回到页面顶部（不跳 #h-update），不然顶部这条提示看不到
-        with mock.patch.object(update_check, "check",
-                               lambda *a, **k: {"ok": True, "newer": True, "latest": good, "checked_at": ""}):
-            checked = client.post("/update/check", data={"token": token})
-        location = checked.headers["Location"]
-        shown = client.get(location).get_data(as_text=True)
-        out["检查更新：提示里不点不存在的按钮、回到顶部看得到提示、写明官网地址"] = (
-            location.endswith("/settings") and "发现新版本 9.9.9" in shown
-            and '点"下载"' not in shown and update_check.DEFAULT_PAGE in shown)
+            # 2026-12-06 玩家反馈：检查更新那条提示写"点「下载」去官网下载"，可页面上没有叫"下载"的按钮
+            # （能一键更新时是"立即更新"，不能一键更新时是"去官网下载"），照着点不到。
+            # 现在不点名，指到「更新」一栏，并把官网地址写出来（和页面上的"去官网下载"同一个地址）；
+            # 回到页面顶部（不跳 #h-update），不然顶部这条提示看不到
+            with mock.patch.object(update_check, "check",
+                                   lambda *a, **k: {"ok": True, "newer": True, "latest": good, "checked_at": ""}):
+                checked = client.post("/update/check", data={"token": token})
+            location = checked.headers["Location"]
+            shown = client.get(location).get_data(as_text=True)
+            out["检查更新：提示里不点不存在的按钮、回到顶部看得到提示、写明官网地址"] = (
+                location.endswith("/settings") and "发现新版本 9.9.9" in shown
+                and '点"下载"' not in shown and update_check.DEFAULT_PAGE in shown)
 
-        app_settings.set_value(updater.RESULT_KEY, {"ok": True, "version": "9.9.9", "from": "0.3.1"})
-        first, again = client.get("/").get_data(as_text=True), client.get("/").get_data(as_text=True)
-        out['刚更新过：顶部说一次"已更新到"，再打开就不说了'] = "已更新到 Evo" in first and "已更新到 Evo" not in again
+            app_settings.set_value(updater.RESULT_KEY, {"ok": True, "version": "9.9.9", "from": "0.3.1"})
+            first, again = client.get("/").get_data(as_text=True), client.get("/").get_data(as_text=True)
+            out['刚更新过：顶部说一次"已更新到"，再打开就不说了'] = "已更新到 Evo" in first and "已更新到 Evo" not in again
 
-    with mock.patch.object(updater, "FROZEN", False):
-        page = client.get("/").get_data(as_text=True)
-    out["不能在 Evo 里更新时：和以前一样去官网下载"] = "查看更新内容并下载" in page and ">立即更新</button>" not in page
+        with mock.patch.object(updater, "FROZEN", False):
+            page = client.get("/").get_data(as_text=True)
+        out["不能在 Evo 里更新时：和以前一样去官网下载"] = "查看更新内容并下载" in page and ">立即更新</button>" not in page
     for key in ("update_latest", "update_auto", "update_dismissed", updater.RESULT_KEY):
         app_settings.set_value(key, None)  # 别影响后面的测试
     return out
@@ -1042,7 +1045,8 @@ def recheck_checks(base):
         release.wait(10)
         return {"ok": False, "error": "测试：没查到", "checked_at": ""}
 
-    with App("recheck-checking") as app:
+    with App("recheck-checking") as app, \
+            mock.patch.object(panel_review_room, "PRIVATE_DISABLE_OFFICIAL_UPDATES", False):
         clicked = latest_for(base, "/recheck-9.9.1d.zip", package(GOOD_FILES), "9.9.1")
         other = latest_for(base, "/recheck-9.9.2d.zip", package(GOOD_FILES), "9.9.2")
         app_settings.set_value("update_latest", clicked)

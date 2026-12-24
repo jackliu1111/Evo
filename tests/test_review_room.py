@@ -67,14 +67,24 @@ def build_minimal_mp4(size_target: int = 128 * 1024, width: int = 1920, height: 
 
 
 class _MiniRelayState:
-    """内存态轻量复盘房中转契约，用于双实例真实 HTTP 上传/下载验证。"""
+    """内存态轻量复盘房中转契约，用于双实例真实 HTTP 上传/下载及焦点/409/代次验证。"""
 
-    def __init__(self, chunk_size: int = 32 * 1024):
+    def __init__(self, chunk_size: int = 32 * 1024, *, enforce_focus: bool = False):
         self.chunk_size = chunk_size
+        self.enforce_focus = enforce_focus
         self.lock = threading.Lock()
         self.clips: dict[str, dict] = {}
         self.chunks: dict[tuple[str, int], bytes] = {}
         self.seq = 0
+        self.upload_focus: str | None = None
+        self.parallel_uploads: list[str] | None = None
+        self.download_focus: str | None = None
+        self.parallel_downloads: list[str] | None = None
+        self.active_clip: str | None = None
+        self.fail_put_409: dict[tuple[str, int], int] = {}
+        self.fail_get_409: dict[tuple[str, int], int] = {}
+        self.put_requests: list[tuple[str, int, str | None]] = []
+        self.get_requests: list[tuple[str, int]] = []
 
     def register_clip(self, payload: dict) -> dict:
         with self.lock:
@@ -99,30 +109,87 @@ class _MiniRelayState:
             self.clips[cid] = clip
             return dict(clip)
 
-    def put_chunk(self, cid: str, index: int, data: bytes) -> bool:
+    def bump_cloud_gen(self, cid: str) -> int:
+        """模拟服务端缓存清理后重建：递增 cloudGen 并清空 ready 位图。"""
         with self.lock:
+            clip = self.clips[cid]
+            clip["cloudGen"] = int(clip.get("cloudGen") or 0) + 1
+            clip["ready"] = [False] * len(clip["ready"])
+            for idx in range(len(clip["ready"])):
+                self.chunks.pop((cid, idx), None)
+            return clip["cloudGen"]
+
+    def _allowed_upload_ids_locked(self) -> set[str]:
+        if self.upload_focus is not None or self.parallel_uploads is not None:
+            ids = set()
+            if self.upload_focus:
+                ids.add(self.upload_focus)
+            for cid in self.parallel_uploads or []:
+                if cid:
+                    ids.add(cid)
+            return ids
+        return set(self.clips.keys())
+
+    def _allowed_download_ids_locked(self) -> set[str]:
+        if self.download_focus is not None or self.parallel_downloads is not None:
+            ids = set()
+            if self.download_focus:
+                ids.add(self.download_focus)
+            for cid in self.parallel_downloads or []:
+                if cid:
+                    ids.add(cid)
+            return ids
+        return set(self.clips.keys())
+
+    def put_chunk(self, cid: str, index: int, data: bytes, gen_header: str | None = None) -> int:
+        with self.lock:
+            self.put_requests.append((cid, index, gen_header))
             clip = self.clips.get(cid)
             if not clip or index < 0 or index >= len(clip["ready"]):
-                return False
+                return 404
+            if gen_header and gen_header != str(clip["cloudGen"]):
+                return 409
+            if self.fail_put_409.get((cid, index), 0) > 0:
+                self.fail_put_409[(cid, index)] -= 1
+                return 409
+            if self.enforce_focus and cid not in self._allowed_upload_ids_locked():
+                return 409
             self.chunks[(cid, index)] = data
             clip["ready"][index] = True
-            return True
+            return 204
 
-    def get_chunk(self, cid: str, index: int) -> bytes | None:
+    def get_chunk(self, cid: str, index: int) -> tuple[int, bytes | None]:
         with self.lock:
-            return self.chunks.get((cid, index))
+            self.get_requests.append((cid, index))
+            clip = self.clips.get(cid)
+            if not clip or index < 0 or index >= len(clip["ready"]) or not clip["ready"][index]:
+                return 404, None
+            if self.fail_get_409.get((cid, index), 0) > 0:
+                self.fail_get_409[(cid, index)] -= 1
+                return 409, None
+            if self.enforce_focus and cid not in self._allowed_download_ids_locked():
+                return 409, None
+            data = self.chunks.get((cid, index))
+            if data is None:
+                return 404, None
+            return 200, data
 
     def snapshot(self) -> dict:
         with self.lock:
             clips = [dict(c, ready=list(c["ready"])) for c in self.clips.values()]
-        focus = clips[0]["id"] if clips else ""
+            default_focus = clips[0]["id"] if clips else ""
+            active = default_focus if self.active_clip is None else self.active_clip
+            up_focus = default_focus if self.upload_focus is None else self.upload_focus
+            up_parallel = [c["id"] for c in clips[1:]] if self.parallel_uploads is None else list(self.parallel_uploads)
+            dl_focus = default_focus if self.download_focus is None else self.download_focus
+            dl_parallel = [c["id"] for c in clips[1:]] if self.parallel_downloads is None else list(self.parallel_downloads)
         return {
             "clips": clips,
-            "activeClip": focus,
-            "uploadFocus": focus,
-            "parallelUploads": [c["id"] for c in clips[1:]],
-            "downloadFocus": focus,
-            "parallelDownloads": [c["id"] for c in clips[1:]],
+            "activeClip": active,
+            "uploadFocus": up_focus,
+            "parallelUploads": up_parallel,
+            "downloadFocus": dl_focus,
+            "parallelDownloads": dl_parallel,
         }
 
 
@@ -156,8 +223,9 @@ def _start_relay_server(relay: _MiniRelayState):
             _, cid, idx = m.groups()
             length = int(self.headers.get("Content-Length") or 0)
             data = self.rfile.read(length)
-            if not relay.put_chunk(cid, int(idx), data):
-                self.send_error(404)
+            status = relay.put_chunk(cid, int(idx), data, self.headers.get("X-Clip-Generation"))
+            if status != 204:
+                self.send_error(status)
                 return
             self.send_response(204)
             self.end_headers()
@@ -168,9 +236,9 @@ def _start_relay_server(relay: _MiniRelayState):
                 self.send_error(404)
                 return
             _, cid, idx = m.groups()
-            data = relay.get_chunk(cid, int(idx))
-            if data is None:
-                self.send_error(404)
+            status, data = relay.get_chunk(cid, int(idx))
+            if status != 200 or data is None:
+                self.send_error(status)
                 return
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -274,7 +342,7 @@ class TestReviewRoomCache(unittest.TestCase):
 
 class TestReviewRoomTwoPeerTransfer(unittest.TestCase):
     def test_two_instances_real_http_upload_download_and_leave_cleanup(self):
-        relay = _MiniRelayState(chunk_size=32 * 1024)
+        relay = _MiniRelayState(chunk_size=32 * 1024, enforce_focus=True)
         server, base_url = _start_relay_server(relay)
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -296,10 +364,11 @@ class TestReviewRoomTwoPeerTransfer(unittest.TestCase):
                 peer_a.set_session({"server_url": base_url, "room": room_id, "member": "memA", "token": "tokA"})
                 peer_b.set_session({"server_url": base_url, "room": room_id, "member": "memB", "token": "tokB"})
 
-                # Peer A 上传真实 MP4（默认关闭 P2P）
+                # Peer A 登记真实 MP4（默认关闭 P2P），再由房间快照授予 uploadFocus 启动上传
                 res = peer_a.upload_local_file(src_mp4)
                 cid = res["clip"]["id"]
                 self.assertFalse(res["clip"]["preferDirect"])
+                peer_a.sync_snapshot(relay.snapshot())
 
                 # 等待 Peer A 分片全部上传到中转服务
                 deadline = time.time() + 10.0
@@ -311,7 +380,7 @@ class TestReviewRoomTwoPeerTransfer(unittest.TestCase):
                 snap = relay.snapshot()
                 self.assertTrue(all(snap["clips"][0]["ready"]), "Peer A 分片未在超时前上传完毕")
 
-                # Peer B 同步房间快照并下载到本地盘缓存
+                # Peer B 同步房间快照（含 downloadFocus）并下载到本地盘缓存
                 peer_b.sync_snapshot(snap)
                 deadline = time.time() + 10.0
                 cached_path = None
@@ -328,6 +397,222 @@ class TestReviewRoomTwoPeerTransfer(unittest.TestCase):
                 self.assertEqual(left["cleared"]["errors"], [])
                 self.assertEqual(left["cache"]["total_bytes"], 0)
                 peer_a.leave_room(room_id)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_register_does_not_put_before_upload_focus_granted(self):
+        relay = _MiniRelayState(chunk_size=32 * 1024, enforce_focus=True)
+        relay.upload_focus = ""
+        relay.parallel_uploads = []
+        server, base_url = _start_relay_server(relay)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                src_mp4 = td_path / "wait_focus.mp4"
+                raw_mp4 = build_minimal_mp4(size_target=96 * 1024)
+                src_mp4.write_bytes(raw_mp4)
+
+                peer = rrclient.ReviewRoomService(rrc.ReviewRoomCache(td_path / "cache", retry_delays=(0.01,)))
+                peer.set_session({"server_url": base_url, "room": "RoomFocusWait001", "member": "memA", "token": "tokA"})
+
+                res = peer.upload_local_file(src_mp4)
+                cid = res["clip"]["id"]
+                time.sleep(0.15)
+                # 登记后尚未获得 uploadFocus：绝不能抢跑发 PUT
+                self.assertEqual(relay.put_requests, [])
+
+                # 即使收到无 uploadFocus 的快照，也绝不发 PUT
+                peer.sync_snapshot(relay.snapshot())
+                peer._wait_inflight(timeout=3.0)
+                self.assertEqual(relay.put_requests, [])
+
+                # 服务端授予 uploadFocus 后，立即上传并完整就绪
+                relay.upload_focus = cid
+                peer.sync_snapshot(relay.snapshot())
+                peer._wait_inflight(timeout=5.0)
+                snap = relay.snapshot()
+                self.assertTrue(all(snap["clips"][0]["ready"]))
+                self.assertEqual(peer.state_view()["diagnostics"]["deferred_409"]["upload"], 0)
+                peer.leave_room("RoomFocusWait001")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_http_409_on_upload_and_download_recovers_on_next_snapshot(self):
+        relay = _MiniRelayState(chunk_size=32 * 1024, enforce_focus=True)
+        server, base_url = _start_relay_server(relay)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                src_mp4 = td_path / "retry_409.mp4"
+                raw_mp4 = build_minimal_mp4(size_target=100 * 1024)
+                expected_sha = hashlib.sha256(raw_mp4).hexdigest()
+                src_mp4.write_bytes(raw_mp4)
+
+                peer_a = rrclient.ReviewRoomService(rrc.ReviewRoomCache(td_path / "cache_a", retry_delays=(0.01,)))
+                peer_b = rrclient.ReviewRoomService(rrc.ReviewRoomCache(td_path / "cache_b", retry_delays=(0.01,)))
+                room_id = "RoomRetry4090001"
+                peer_a.set_session({"server_url": base_url, "room": room_id, "member": "memA", "token": "tokA"})
+                peer_b.set_session({"server_url": base_url, "room": room_id, "member": "memB", "token": "tokB"})
+
+                res = peer_a.upload_local_file(src_mp4)
+                cid = res["clip"]["id"]
+
+                # 1. 注入上传分片 #0 的瞬态 HTTP 409
+                relay.fail_put_409[(cid, 0)] = 1
+                peer_a.sync_snapshot(relay.snapshot())
+                peer_a._wait_inflight(timeout=5.0)
+                snap_after_409 = relay.snapshot()
+                self.assertFalse(snap_after_409["clips"][0]["ready"][0], "分片 #0 应被 409 暂缓")
+                st_a = peer_a.state_view()
+                self.assertGreaterEqual(st_a["diagnostics"]["deferred_409"]["upload"], 1)
+                self.assertFalse(any(e["level"] == "error" for e in st_a["events"]), f"409 不应刷错误日志: {st_a['events']}")
+
+                # 下一次 sync_snapshot 重新调度分片 #0，完成 100% 上传
+                peer_a.sync_snapshot(snap_after_409)
+                peer_a._wait_inflight(timeout=5.0)
+                snap_ready = relay.snapshot()
+                self.assertTrue(all(snap_ready["clips"][0]["ready"]), "二次快照后应完成全部上传")
+
+                # 2. 注入下载分片 #0 的瞬态 HTTP 409
+                relay.fail_get_409[(cid, 0)] = 1
+                peer_b.sync_snapshot(snap_ready)
+                peer_b._wait_inflight(timeout=5.0)
+                st_b = peer_b.state_view()
+                self.assertFalse(st_b["downloads"][cid]["complete"])
+                self.assertEqual(st_b["downloads"][cid]["error"], "", "下载 409 不得写入永久 error")
+                self.assertGreaterEqual(st_b["diagnostics"]["deferred_409"]["download"], 1)
+                self.assertFalse(any(e["level"] == "error" for e in st_b["events"]), f"下载 409 不应刷错误日志: {st_b['events']}")
+
+                # 下一次 sync_snapshot 补齐分片 #0，校验 SHA-256 完全一致
+                peer_b.sync_snapshot(snap_ready)
+                peer_b._wait_inflight(timeout=5.0)
+                cached_path, is_cached = peer_b.resolve_media_path(room_id, cid)
+                self.assertTrue(is_cached and cached_path is not None)
+                self.assertEqual(hashlib.sha256(cached_path.read_bytes()).hexdigest(), expected_sha)
+
+                # 3. 验证 cloudGen 递增后允许以新 X-Clip-Generation 重新上传全部防呆分片
+                new_gen = relay.bump_cloud_gen(cid)
+                self.assertEqual(new_gen, 2)
+                relay.put_requests.clear()
+                peer_a.sync_snapshot(relay.snapshot())
+                peer_a._wait_inflight(timeout=5.0)
+                snap_gen2 = relay.snapshot()
+                self.assertTrue(all(snap_gen2["clips"][0]["ready"]), "cloudGen 递增后应重新上传全部通过")
+                self.assertTrue(all(gen_hdr == "2" for _, _, gen_hdr in relay.put_requests))
+
+                peer_a.leave_room(room_id)
+                peer_b.leave_room(room_id)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_unfocused_clips_not_downloaded_when_download_focus_elsewhere(self):
+        relay = _MiniRelayState(chunk_size=32 * 1024, enforce_focus=True)
+        server, base_url = _start_relay_server(relay)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                mp4_1 = td_path / "clip1.mp4"
+                mp4_2 = td_path / "clip2.mp4"
+                raw_1 = build_minimal_mp4(size_target=70 * 1024, duration_sec=8.0)
+                raw_2 = build_minimal_mp4(size_target=80 * 1024, duration_sec=11.0)
+                mp4_1.write_bytes(raw_1)
+                mp4_2.write_bytes(raw_2)
+
+                peer_a = rrclient.ReviewRoomService(rrc.ReviewRoomCache(td_path / "cache_a", retry_delays=(0.01,)))
+                peer_b = rrclient.ReviewRoomService(rrc.ReviewRoomCache(td_path / "cache_b", retry_delays=(0.01,)))
+                room_id = "RoomDlFocus00001"
+                peer_a.set_session({"server_url": base_url, "room": room_id, "member": "memA", "token": "tokA"})
+                peer_b.set_session({"server_url": base_url, "room": room_id, "member": "memB", "token": "tokB"})
+
+                cid1 = peer_a.upload_local_file(mp4_1)["clip"]["id"]
+                cid2 = peer_a.upload_local_file(mp4_2)["clip"]["id"]
+                peer_a.sync_snapshot(relay.snapshot())
+                peer_a._wait_inflight(timeout=5.0)
+
+                # 即使 activeClip 指向 cid2，只要 downloadFocus=cid1 且 parallelDownloads=[]，绝不能偷下 cid2
+                relay.active_clip = cid2
+                relay.download_focus = cid1
+                relay.parallel_downloads = []
+                relay.get_requests.clear()
+
+                peer_b.sync_snapshot(relay.snapshot())
+                peer_b._wait_inflight(timeout=5.0)
+                requested_cids = {cid for cid, _ in relay.get_requests}
+                self.assertEqual(requested_cids, {cid1}, f"未获焦片段 {cid2} 不得被提前下载: {relay.get_requests}")
+                p1, ok1 = peer_b.resolve_media_path(room_id, cid1)
+                self.assertTrue(ok1 and p1 is not None and p1.read_bytes() == raw_1)
+                self.assertEqual(peer_b.state_view()["diagnostics"]["deferred_409"]["download"], 0)
+
+                # 切换 downloadFocus 到 cid2 后，才开始下载 cid2 并校验完整性
+                relay.download_focus = cid2
+                peer_b.sync_snapshot(relay.snapshot())
+                peer_b._wait_inflight(timeout=5.0)
+                p2, ok2 = peer_b.resolve_media_path(room_id, cid2)
+                self.assertTrue(ok2 and p2 is not None)
+                self.assertEqual(hashlib.sha256(p2.read_bytes()).hexdigest(), hashlib.sha256(raw_2).hexdigest())
+
+                peer_a.leave_room(room_id)
+                peer_b.leave_room(room_id)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_enqueue_local_upload_async_populates_local_clip_ids_and_upload_jobs(self):
+        relay = _MiniRelayState(chunk_size=32 * 1024, enforce_focus=True)
+        relay.upload_focus = ""
+        relay.parallel_uploads = []
+        server, base_url = _start_relay_server(relay)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                src_mp4 = td_path / "async_upload.mp4"
+                raw_mp4 = build_minimal_mp4(size_target=90 * 1024)
+                src_mp4.write_bytes(raw_mp4)
+
+                peer = rrclient.ReviewRoomService(rrc.ReviewRoomCache(td_path / "cache", retry_delays=(0.01,)))
+                peer.set_session({"server_url": base_url, "room": "RoomAsyncUp00001", "member": "memA", "token": "tokA"})
+
+                # 模拟耗时哈希：验证 enqueue_local_upload 立即返回 hashing 任务且不阻塞主线程
+                gate = threading.Event()
+                real_fp = rrclient.compute_fingerprint
+
+                def slow_fp(path, *args, **kwargs):
+                    gate.wait(timeout=3.0)
+                    return real_fp(path, *args, **kwargs)
+
+                with patch("review_room_client.compute_fingerprint", side_effect=slow_fp):
+                    t0 = time.perf_counter()
+                    queued = peer.enqueue_local_upload(src_mp4)
+                    elapsed = time.perf_counter() - t0
+                    self.assertLess(elapsed, 0.5)
+                    self.assertEqual(queued["stage"], "hashing")
+                    st_pending = peer.state_view()
+                    self.assertTrue(any(j["id"] == queued["id"] and j["stage"] == "hashing" for j in st_pending["upload_jobs"]))
+                    gate.set()
+                    peer._wait_inflight(timeout=5.0)
+
+                st_done = peer.state_view()
+                self.assertEqual(len(st_done["local_clip_ids"]), 1)
+                cid = st_done["local_clip_ids"][0]
+                matched = [j for j in st_done["upload_jobs"] if j["id"] == queued["id"]]
+                self.assertEqual(len(matched), 1)
+                self.assertEqual(matched[0]["clip_id"], cid)
+                self.assertEqual(matched[0]["stage"], "uploading")
+                # 异步登记完成后仍未获 uploadFocus，不应抢跑 PUT
+                self.assertEqual(relay.put_requests, [])
+
+                # 获焦上传完成后 upload_jobs 进入 done
+                relay.upload_focus = cid
+                peer.sync_snapshot(relay.snapshot())
+                peer._wait_inflight(timeout=5.0)
+                peer.sync_snapshot(relay.snapshot())
+                st_finished = peer.state_view()
+                matched_done = [j for j in st_finished["upload_jobs"] if j["id"] == queued["id"]]
+                self.assertEqual(matched_done[0]["stage"], "done")
+                peer.leave_room("RoomAsyncUp00001")
         finally:
             server.shutdown()
             server.server_close()
@@ -390,6 +675,50 @@ class TestReviewRoomFlaskRoutes(unittest.TestCase):
                 self.assertEqual(chk.status_code, 302)
                 dl = client.post("/update/download", data={"token": tok}, base_url="http://127.0.0.1:5000")
                 self.assertEqual(dl.status_code, 302)
+
+                # 6. 验证 POST /review-room/api/pick-upload 默认非阻塞入队与 sync=1 同步登记
+                relay = _MiniRelayState(chunk_size=32 * 1024, enforce_focus=True)
+                server, base_url = _start_relay_server(relay)
+                try:
+                    mp4_async = Path(td) / "pick_async.mp4"
+                    mp4_sync = Path(td) / "pick_sync.mp4"
+                    mp4_async.write_bytes(build_minimal_mp4(size_target=72 * 1024))
+                    mp4_sync.write_bytes(build_minimal_mp4(size_target=72 * 1024))
+                    svc.set_session({
+                        "server_url": base_url,
+                        "room": "RoomPickUpload01",
+                        "member": "memPick",
+                        "token": "tokPick",
+                    })
+                    r_async = client.post(
+                        "/review-room/api/pick-upload",
+                        data={"token": tok, "path": str(mp4_async)},
+                        base_url="http://127.0.0.1:5000",
+                    )
+                    self.assertEqual(r_async.status_code, 200)
+                    async_body = r_async.get_json()
+                    self.assertTrue(async_body["ok"])
+                    self.assertEqual(len(async_body["queued"]), 1)
+                    self.assertEqual(async_body["results"], [])
+                    self.assertTrue(any(j["id"] == async_body["queued"][0]["id"] for j in async_body["upload_jobs"]))
+                    svc._wait_inflight(timeout=5.0)
+                    self.assertEqual(len(svc.state_view()["local_clip_ids"]), 1)
+
+                    r_sync = client.post(
+                        "/review-room/api/pick-upload",
+                        data={"token": tok, "path": str(mp4_sync), "sync": "1"},
+                        base_url="http://127.0.0.1:5000",
+                    )
+                    self.assertEqual(r_sync.status_code, 200)
+                    sync_body = r_sync.get_json()
+                    self.assertTrue(sync_body["ok"])
+                    self.assertEqual(sync_body["queued"], [])
+                    self.assertEqual(len(sync_body["results"]), 1)
+                    self.assertEqual(len(sync_body["local_clip_ids"]), 2)
+                    svc.leave_room("RoomPickUpload01")
+                finally:
+                    server.shutdown()
+                    server.server_close()
             finally:
                 os.environ.pop("EVO_REVIEW_CACHE_DIR", None)
 
