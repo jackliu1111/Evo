@@ -211,13 +211,11 @@ class ReviewRoomAutoCutTests(unittest.TestCase):
         try:
             match_recording._notify_recording_saved(Path("/tmp/demo.mp4"), logs.append)
             self.assertEqual(seen, [str(Path("/tmp/demo.mp4"))])
-            self.assertTrue(any("录像完成回调出错" in x for x in logs))
+            self.assertTrue(any("扩展回调执行失败" in x for x in logs))
         finally:
-            with match_recording._SAVED_LOCK:
-                if bad_listener in match_recording._SAVED_LISTENERS:
-                    match_recording._SAVED_LISTENERS.remove(bad_listener)
-                if good_listener in match_recording._SAVED_LISTENERS:
-                    match_recording._SAVED_LISTENERS.remove(good_listener)
+            for cb in (bad_listener, good_listener):
+                if cb in match_recording._RECORDING_SAVED_LISTENERS:
+                    match_recording._RECORDING_SAVED_LISTENERS.remove(cb)
 
     def test_app_window_deactivate_low_memory_and_live_room_no_suspend(self):
         if sys.platform != "win32":
