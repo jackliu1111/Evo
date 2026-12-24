@@ -191,7 +191,7 @@ class ReviewRoomAutoCutTests(unittest.TestCase):
         stubs = {}
         for mod_name in ("cv2", "onnxruntime", "rapidocr", "rapidocr_onnxruntime"):
             if mod_name not in sys.modules:
-                stubs[mod_name] = SimpleNamespace(RapidOCR=object)
+                stubs[mod_name] = SimpleNamespace(RapidOCR=object, __file__=__file__)
         with mock.patch.dict(sys.modules, stubs):
             try:
                 import match_recording
