@@ -184,11 +184,17 @@ class ReviewRoomAutoCutTests(unittest.TestCase):
             self.assertNotIn(ch, cleaned)
 
     def test_match_recording_saved_listener_hook(self):
-        try:
-            import match_recording
-        except ImportError:
-            self.skipTest("match_recording dependencies (numpy) not installed in this environment")
+        stubs = {}
+        for mod_name in ("cv2", "onnxruntime"):
+            if mod_name not in sys.modules:
+                stubs[mod_name] = SimpleNamespace()
+        with mock.patch.dict(sys.modules, stubs):
+            try:
+                import match_recording
+            except ImportError as exc:
+                self.skipTest(f"match_recording dependencies not installed: {exc}")
         seen: list[str] = []
+        logs: list[str] = []
 
         def bad_listener(_path):
             raise RuntimeError("boom")
@@ -196,7 +202,6 @@ class ReviewRoomAutoCutTests(unittest.TestCase):
         def good_listener(path):
             seen.append(str(path))
 
-        logs: list[str] = []
         match_recording.register_recording_saved_listener(bad_listener)
         match_recording.register_recording_saved_listener(good_listener)
         try:
@@ -213,11 +218,10 @@ class ReviewRoomAutoCutTests(unittest.TestCase):
     def test_app_window_deactivate_low_memory_and_live_room_no_suspend(self):
         if sys.platform != "win32":
             self.skipTest("app_window imports Win32 DLLs on Windows")
-        import app_window
-
         win_state = SimpleNamespace(Normal="Normal", Minimized="Minimized", Maximized="Maximized")
         mem_level = SimpleNamespace(Low="Low", Normal="Normal")
         fake_modules = {
+            "webview": SimpleNamespace(settings={}, FileDialog=SimpleNamespace(FOLDER=0, SAVE=1)),
             "System": SimpleNamespace(Action=lambda fn: fn),
             "System.Windows": SimpleNamespace(),
             "System.Windows.Forms": SimpleNamespace(FormWindowState=win_state),
@@ -243,6 +247,8 @@ class ReviewRoomAutoCutTests(unittest.TestCase):
                 self.IsSuspended = False
 
         with mock.patch.dict(sys.modules, fake_modules):
+            import app_window
+
             core = FakeCore("http://127.0.0.1:5000/review-room")
             wv = SimpleNamespace(CoreWebView2=core, Visible=True)
             form = SimpleNamespace(
