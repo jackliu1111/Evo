@@ -184,10 +184,14 @@ class ReviewRoomAutoCutTests(unittest.TestCase):
             self.assertNotIn(ch, cleaned)
 
     def test_match_recording_saved_listener_hook(self):
+        try:
+            import numpy  # noqa: F401 提前导入，避免 patch.dict 退出时移除 C 扩展导致后续用例重载失败
+        except ImportError:
+            self.skipTest("numpy not installed in this environment")
         stubs = {}
-        for mod_name in ("cv2", "onnxruntime"):
+        for mod_name in ("cv2", "onnxruntime", "rapidocr", "rapidocr_onnxruntime"):
             if mod_name not in sys.modules:
-                stubs[mod_name] = SimpleNamespace()
+                stubs[mod_name] = SimpleNamespace(RapidOCR=object)
         with mock.patch.dict(sys.modules, stubs):
             try:
                 import match_recording
