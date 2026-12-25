@@ -26,6 +26,7 @@ if str(CODE) not in sys.path:
 
 import review_room_cache as rrc  # noqa: E402
 import review_room_client as rrclient  # noqa: E402
+import review_room_ws as rrws  # noqa: E402
 
 
 def _box(box_type: bytes, payload: bytes) -> bytes:
@@ -339,6 +340,85 @@ class TestReviewRoomCache(unittest.TestCase):
             self.assertIsNone(cache.get_ready_path("OldRoom_00000001", "c1"))
             self.assertIsNotNone(cache.get_ready_path("KeepRoom_0000001", "c2"))
 
+    def test_acquire_ready_path_refcount_and_write_chunk_protects_active_reader(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = rrc.ReviewRoomCache(Path(td) / ".apex-review-cache", retry_delays=(0.01,))
+            rid, cid = "RoomReadGuard01", "clipGuard"
+            # 未就绪时 acquire_ready_path 返回 None 且不增加读计数
+            self.assertIsNone(cache.acquire_ready_path(rid, cid))
+            self.assertFalse(cache._is_reading(rid, cid))
+
+            blob = b"D" * 16_384
+            cache.write_chunk(rid, cid, name="guard.mp4", size=len(blob), chunk_size=len(blob), index=0, data=blob)
+            ready = cache.acquire_ready_path(rid, cid)
+            self.assertIsNotNone(ready)
+            self.assertTrue(cache._is_reading(rid, cid))
+            try:
+                # 正在读取时尝试以不同 size 覆写必须拒绝，且不得破坏已有完整文件与元数据
+                with self.assertRaises(PermissionError):
+                    cache.write_chunk(rid, cid, name="guard.mp4", size=len(blob) + 1024,
+                                      chunk_size=len(blob) + 1024, index=0, data=b"E" * (len(blob) + 1024))
+                st = cache.get_clip_state(rid, cid)
+                self.assertIsNotNone(st)
+                self.assertTrue(st["complete"])
+                self.assertEqual(ready.read_bytes(), blob)
+                self.assertFalse(ready.with_name(ready.name + ".part").exists())
+            finally:
+                cache.release_reader(rid, cid)
+            self.assertFalse(cache._is_reading(rid, cid))
+
+    def test_clear_room_pending_cleanup_on_release_and_reentry_cancels_pending(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = rrc.ReviewRoomCache(Path(td) / ".apex-review-cache", retry_delays=(0.01,))
+            rid, cid = "RoomPendingClr1", "clipHold"
+            blob = b"F" * 16_384
+            cache.write_chunk(rid, cid, name="hold.mp4", size=len(blob), chunk_size=len(blob), index=0, data=blob)
+            ready = cache.acquire_ready_path(rid, cid)
+            self.assertIsNotNone(ready)
+            self.assertTrue(cache._is_reading(rid, cid))
+
+            real_unlink = Path.unlink
+
+            def win_locked_while_reading(path_self, *args, **kwargs):
+                if path_self == ready and cache._is_reading(rid, cid):
+                    err = PermissionError("sharing violation")
+                    err.winerror = 32  # type: ignore[attr-defined]
+                    raise err
+                return real_unlink(path_self, *args, **kwargs)
+
+            with patch.object(Path, "unlink", win_locked_while_reading):
+                res = cache.clear_room(rid, wait_readers_timeout=0.02)
+            # 读句柄未释放且 WinError 32 阻断删除时，房间进入待清理且保留完整缓存（无孤儿媒体）
+            self.assertTrue(res["errors"])
+            self.assertIn(rid, cache._pending_clear_rooms)
+            self.assertTrue(ready.exists())
+            self.assertIsNotNone(cache.get_ready_path(rid, cid))
+
+            # 释放最后一个读计数后，自动补删房间目录与媒体文件
+            cache.release_reader(rid, cid)
+            self.assertFalse(cache._is_reading(rid, cid))
+            self.assertNotIn(rid, cache._pending_clear_rooms)
+            self.assertFalse(cache._room_dir(rid).exists())
+            self.assertFalse(ready.exists())
+
+            # 场景二：退房 pending 期间重入房间（新的 acquire_reader）必须取消延迟删除
+            cache.write_chunk(rid, cid, name="hold.mp4", size=len(blob), chunk_size=len(blob), index=0, data=blob)
+            ready2 = cache.acquire_ready_path(rid, cid)
+            self.assertIsNotNone(ready2)
+            with patch.object(Path, "unlink", win_locked_while_reading):
+                res2 = cache.clear_room(rid, wait_readers_timeout=0.02)
+            self.assertTrue(res2["errors"])
+            self.assertIn(rid, cache._pending_clear_rooms)
+
+            # 旧流尚未结束前新会话重入读，取消 pending；旧流与新流相继结束都不应误删房间
+            cache.acquire_reader(rid, cid)
+            self.assertNotIn(rid, cache._pending_clear_rooms)
+            cache.release_reader(rid, cid)
+            self.assertTrue(ready2.exists())
+            cache.release_reader(rid, cid)
+            self.assertFalse(cache._is_reading(rid, cid))
+            self.assertTrue(ready2.exists())
+
 
 class TestReviewRoomTwoPeerTransfer(unittest.TestCase):
     def test_two_instances_real_http_upload_download_and_leave_cleanup(self):
@@ -617,6 +697,147 @@ class TestReviewRoomTwoPeerTransfer(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_stale_snapshot_preserves_pending_local_clip_until_seen_then_deletes(self):
+        relay = _MiniRelayState(chunk_size=32 * 1024, enforce_focus=True)
+        server, base_url = _start_relay_server(relay)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                src_mp4 = td_path / "stale_snap.mp4"
+                src_mp4.write_bytes(build_minimal_mp4(size_target=72 * 1024))
+                peer = rrclient.ReviewRoomService(rrc.ReviewRoomCache(td_path / "cache", retry_delays=(0.01,)))
+                peer.set_session({"server_url": base_url, "room": "RoomStaleSnap1", "member": "memA", "token": "tokA"})
+
+                res = peer.upload_local_file(src_mp4)
+                cid = res["clip"]["id"]
+                self.assertIn(cid, peer._local_files)
+                self.assertIn(cid, peer._pending_local_clips)
+
+                # 刚登记后收到尚未包含 cid 的旧快照，不得误删本地文件映射
+                peer.sync_snapshot({"clips": [], "activeClip": ""})
+                self.assertIn(cid, peer._local_files)
+                resolved, is_cached = peer.resolve_media_path("RoomStaleSnap1", cid)
+                self.assertEqual(resolved, src_mp4.resolve())
+                self.assertFalse(is_cached)
+
+                # 一旦新快照里出现过 cid，宽限标记清除；后续再从快照消失才视为真删除
+                peer.sync_snapshot(relay.snapshot())
+                peer._wait_inflight(timeout=5.0)
+                self.assertNotIn(cid, peer._pending_local_clips)
+                self.assertIn(cid, peer._local_files)
+
+                peer.sync_snapshot({"clips": [], "activeClip": ""})
+                self.assertNotIn(cid, peer._local_files)
+
+                # 若新登记片段超过 15s 宽限期仍未出现在快照中，也应清理
+                res2 = peer.upload_local_file(src_mp4)
+                cid2 = res2["clip"]["id"]
+                peer._pending_local_clips[cid2] = time.monotonic() - 20.0
+                peer.sync_snapshot({"clips": [], "activeClip": ""})
+                self.assertNotIn(cid2, peer._local_files)
+
+                peer.leave_room("RoomStaleSnap1")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestReviewRoomWsBridge(unittest.TestCase):
+    def test_ws_bridge_ticket_security_and_bidirectional_relay(self):
+        import base64
+        import socket
+
+        # RFC 6455 Section 1.3 canonical test vector — catches any WS_GUID typo
+        self.assertEqual(
+            rrws._ws_accept_value("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        )
+
+        received_by_upstream: list[str] = []
+        upstream_paths: list[str] = []
+
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(4)
+        upstream_port = srv_sock.getsockname()[1]
+        stop_event = threading.Event()
+
+        def _upstream_loop():
+            srv_sock.settimeout(0.2)
+            while not stop_event.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    reader = rrws._SockReader(conn)
+                    req_head = reader.read_until(b"\r\n\r\n")
+                    req_line, headers = rrws._parse_http_headers(req_head)
+                    upstream_paths.append(req_line.split(" ")[1])
+                    accept = rrws._ws_accept_value(headers["sec-websocket-key"])
+                    conn.sendall(
+                        f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
+                    )
+                    fin, op, payload = rrws._read_ws_frame(reader)
+                    if op == 0x1:
+                        text = payload.decode("utf-8")
+                        received_by_upstream.append(text)
+                        conn.sendall(rrws._encode_ws_frame(True, 0x1, f"echo:{text}".encode("utf-8"), mask=False))
+                except OSError:
+                    pass
+                finally:
+                    rrws._close_sock(conn)
+
+        t_up = threading.Thread(target=_upstream_loop, daemon=True)
+        t_up.start()
+        bridge = rrws.ReviewRoomWsBridge()
+        try:
+            # 1. 无效票据必须被拒绝（403）
+            with socket.create_connection(("127.0.0.1", bridge.port), timeout=5.0) as bad_cli:
+                ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+                bad_cli.sendall(
+                    f"GET /?ticket=invalid_ticket HTTP/1.1\r\nHost: 127.0.0.1:{bridge.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode("ascii")
+                )
+                bad_resp = bad_cli.recv(1024).decode("iso-8859-1")
+                self.assertIn("403 Forbidden", bad_resp)
+
+            # 2. 有效一次性票据可完成握手与双向帧转发
+            ticket = bridge.issue_ticket(f"http://127.0.0.1:{upstream_port}/review", "RoomWsBridge01")
+            with socket.create_connection(("127.0.0.1", bridge.port), timeout=5.0) as cli:
+                ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+                cli.sendall(
+                    f"GET /?ticket={ticket} HTTP/1.1\r\nHost: 127.0.0.1:{bridge.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode("ascii")
+                )
+                cli_reader = rrws._SockReader(cli)
+                resp_head = cli_reader.read_until(b"\r\n\r\n").decode("iso-8859-1")
+                self.assertIn("101 Switching Protocols", resp_head)
+                cli.sendall(rrws._encode_ws_frame(True, 0x1, b'{"type":"ping"}', mask=True))
+                _, op, echo_payload = rrws._read_ws_frame(cli_reader)
+                self.assertEqual(op, 0x1)
+                self.assertEqual(echo_payload.decode("utf-8"), 'echo:{"type":"ping"}')
+
+            self.assertEqual(upstream_paths, ["/review/api/rooms/RoomWsBridge01/socket"])
+            self.assertEqual(received_by_upstream, ['{"type":"ping"}'])
+
+            # 3. 同一票据不能重复使用（403）
+            with socket.create_connection(("127.0.0.1", bridge.port), timeout=5.0) as reuse_cli:
+                ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+                reuse_cli.sendall(
+                    f"GET /?ticket={ticket} HTTP/1.1\r\nHost: 127.0.0.1:{bridge.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode("ascii")
+                )
+                reuse_resp = reuse_cli.recv(1024).decode("iso-8859-1")
+                self.assertIn("403 Forbidden", reuse_resp)
+        finally:
+            stop_event.set()
+            bridge.close()
+            try:
+                srv_sock.close()
+            except OSError:
+                pass
+            t_up.join(timeout=2.0)
+
 
 class TestReviewRoomMemoryMetrics(unittest.TestCase):
     """M3 内存指标：只统计 Evo 自己的进程树，Proc.memory 本身就是 MB。"""
@@ -783,6 +1004,38 @@ class TestReviewRoomFlaskRoutes(unittest.TestCase):
                 self.assertEqual(body["cleared"]["errors"], [], msg=str(body))
                 self.assertEqual(body["cache"]["total_bytes"], 0, msg=str(body))
 
+                # 4b. 验证 HEAD 与 304 条件请求不会泄漏读计数
+                svc.cache.write_chunk("RoomFlaskTest001", "clipHead304", name="h304.mp4",
+                                      size=len(mp4_bytes), chunk_size=len(mp4_bytes), index=0, data=mp4_bytes)
+                r_head = client.head(
+                    f"/review-room/media/RoomFlaskTest001/clipHead304?t={tok}",
+                    base_url="http://127.0.0.1:5000",
+                )
+                self.assertEqual(r_head.status_code, 200)
+                etag = r_head.headers.get("ETag")
+                last_mod = r_head.headers.get("Last-Modified")
+                r_head.close()
+                self.assertFalse(svc.cache._is_reading("RoomFlaskTest001", "clipHead304"))
+
+                cond_headers = {}
+                if etag:
+                    cond_headers["If-None-Match"] = etag
+                if last_mod:
+                    cond_headers["If-Modified-Since"] = last_mod
+                self.assertTrue(cond_headers, "send_file must provide ETag or Last-Modified for 304 check")
+                r_304 = client.get(
+                    f"/review-room/media/RoomFlaskTest001/clipHead304?t={tok}",
+                    headers=cond_headers,
+                    base_url="http://127.0.0.1:5000",
+                )
+                self.assertEqual(r_304.status_code, 304)
+                r_304.close()
+                self.assertFalse(svc.cache._is_reading("RoomFlaskTest001", "clipHead304"))
+                clr2 = client.post("/review-room/api/cache/clear", data={"token": tok},
+                                   base_url="http://127.0.0.1:5000")
+                self.assertEqual(clr2.status_code, 200)
+                self.assertEqual(clr2.get_json()["cache"]["total_bytes"], 0)
+
                 # 5. 私房分支下官方检查更新与一键更新安全短路
                 chk = client.post("/update/check", data={"token": tok}, base_url="http://127.0.0.1:5000")
                 self.assertEqual(chk.status_code, 302)
@@ -865,6 +1118,119 @@ class TestReviewRoomFlaskRoutes(unittest.TestCase):
                 self.assertIsInstance(state.get_json()["game_foreground"], bool)
             finally:
                 os.environ.pop("EVO_REVIEW_CACHE_DIR", None)
+
+    def test_remote_proxy_and_ws_ticket_routes(self):
+        try:
+            import flask  # noqa: F401
+        except ImportError:
+            self.skipTest("当前 Python 环境未安装 Flask，跳过路由集成测试")
+
+        seen_requests: list[tuple[str, str, str, str]] = []
+
+        class MockRemoteHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self):
+                seen_requests.append(("GET", self.path, self.headers.get("Authorization", ""), ""))
+                raw = json.dumps({"maxClips": 12, "createKeyRequired": False}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length).decode("utf-8") if length else ""
+                seen_requests.append(("POST", self.path, self.headers.get("Authorization", ""), body))
+                raw = json.dumps({"room": "RoomProxy001", "member": "mem1", "token": "tok1"}).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        remote_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockRemoteHandler)
+        remote_thread = threading.Thread(target=remote_srv.serve_forever, daemon=True)
+        remote_thread.start()
+        remote_url = f"http://127.0.0.1:{remote_srv.server_port}/review/"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                os.environ["EVO_REVIEW_CACHE_DIR"] = str(Path(td) / ".apex-review-cache")
+                try:
+                    import panel_app
+                    import panel_review_room
+
+                    panel_review_room._service = None
+                    client = panel_app.app.test_client()
+                    tok = panel_app.app.config["TOKEN"]
+
+                    # 1. 白名单拦截非法路径与错误 HTTP 方法
+                    bad_path = client.post(
+                        "/review-room/api/remote",
+                        data={"token": tok, "server_url": remote_url, "path": "/api/rooms/r1/clips", "method": "POST"},
+                        base_url="http://127.0.0.1:5000",
+                    )
+                    self.assertEqual(bad_path.status_code, 400)
+
+                    bad_method = client.post(
+                        "/review-room/api/remote",
+                        data={"token": tok, "server_url": remote_url, "path": "/api/config", "method": "POST"},
+                        base_url="http://127.0.0.1:5000",
+                    )
+                    self.assertEqual(bad_method.status_code, 400)
+
+                    # 2. 合法 /api/config 与 /api/rooms 转发
+                    ok_cfg = client.post(
+                        "/review-room/api/remote",
+                        data={"token": tok, "server_url": remote_url, "path": "/api/config", "method": "GET"},
+                        base_url="http://127.0.0.1:5000",
+                    )
+                    self.assertEqual(ok_cfg.status_code, 200)
+                    self.assertEqual(ok_cfg.get_json()["maxClips"], 12)
+
+                    ok_join = client.post(
+                        "/review-room/api/remote",
+                        data={
+                            "token": tok,
+                            "server_url": remote_url,
+                            "path": "/api/rooms/RoomProxy001/join",
+                            "method": "POST",
+                            "auth_token": "secret-join-tok",
+                            "body": json.dumps({"name": "Tester"}),
+                        },
+                        base_url="http://127.0.0.1:5000",
+                    )
+                    self.assertEqual(ok_join.status_code, 201)
+                    self.assertEqual(ok_join.get_json()["room"], "RoomProxy001")
+                    self.assertEqual(seen_requests[0][:2], ("GET", "/api/config"))
+                    self.assertEqual(seen_requests[1][0], "POST")
+                    self.assertEqual(seen_requests[1][1], "/api/rooms/RoomProxy001/join")
+                    self.assertEqual(seen_requests[1][2], "Bearer secret-join-tok")
+
+                    # 3. /review-room/api/ws-ticket 返回回环 WS 地址并校验 room_id
+                    bad_ws = client.post(
+                        "/review-room/api/ws-ticket",
+                        data={"token": tok, "server_url": remote_url, "room": "../bad"},
+                        base_url="http://127.0.0.1:5000",
+                    )
+                    self.assertEqual(bad_ws.status_code, 400)
+
+                    ok_ws = client.post(
+                        "/review-room/api/ws-ticket",
+                        data={"token": tok, "server_url": remote_url, "room": "RoomProxy001"},
+                        base_url="http://127.0.0.1:5000",
+                    )
+                    self.assertEqual(ok_ws.status_code, 200)
+                    ws_url = ok_ws.get_json()["ws_url"]
+                    self.assertTrue(ws_url.startswith("ws://127.0.0.1:"))
+                    self.assertIn("?ticket=", ws_url)
+                finally:
+                    os.environ.pop("EVO_REVIEW_CACHE_DIR", None)
+        finally:
+            remote_srv.shutdown()
+            remote_srv.server_close()
 
 
 if __name__ == "__main__":

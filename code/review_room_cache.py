@@ -100,8 +100,15 @@ def _rmtree_retry(folder: Path, delays=WIN_LOCK_RETRY_DELAYS) -> tuple[int, list
         return 0, []
     for root, dirs, files in os.walk(folder, topdown=False):
         root_path = Path(root)
-        for fname in files:
+        # 先删媒体/分片文件，再删 .meta.json；若某个片段的媒体文件被占用，保留其 .meta.json 避免产生无元数据孤儿文件
+        sorted_files = sorted(files, key=lambda fn: (1 if fn.endswith(".meta.json") else 0, fn))
+        failed_cids: set[str] = set()
+        for fname in sorted_files:
             fpath = root_path / fname
+            if fname.endswith(".meta.json"):
+                cid = fname[:-len(".meta.json")]
+                if cid in failed_cids:
+                    continue
             try:
                 size = fpath.stat().st_size
             except OSError:
@@ -110,6 +117,9 @@ def _rmtree_retry(folder: Path, delays=WIN_LOCK_RETRY_DELAYS) -> tuple[int, list
                 freed += size
             else:
                 errors.append(str(fpath))
+                cid = fname.split(".", 1)[0]
+                if cid:
+                    failed_cids.add(cid)
         for dname in dirs:
             dpath = root_path / dname
             try:
@@ -146,8 +156,11 @@ class ReviewRoomCache:
         self._limit_bytes = max(MIN_CACHE_LIMIT_BYTES, min(MAX_CACHE_LIMIT_BYTES, int(limit_bytes)))
         self._retry_delays = tuple(retry_delays)
         self._lock = threading.RLock()
+        self._reader_cond = threading.Condition(self._lock)
         self._clip_locks: dict[tuple[str, str], threading.RLock] = {}
         self._readers: dict[tuple[str, str], int] = {}
+        self._pending_clear_rooms: set[str] = set()
+        self._room_epochs: dict[str, int] = {}
 
     @property
     def root(self) -> Path:
@@ -190,19 +203,59 @@ class ReviewRoomCache:
         part_path = rdir / f"{cid}{ext}.part"
         return final_path, part_path
 
+    def _room_has_readers_locked(self, room_id: str) -> bool:
+        return any(r == room_id and c > 0 for (r, _), c in self._readers.items())
+
     def acquire_reader(self, room_id: str, clip_id: str) -> None:
-        key = (sanitize_id(room_id, "room_id"), sanitize_id(clip_id, "clip_id"))
+        rid = sanitize_id(room_id, "room_id")
+        cid = sanitize_id(clip_id, "clip_id")
+        key = (rid, cid)
         with self._lock:
+            self._pending_clear_rooms.discard(rid)
+            self._room_epochs[rid] = self._room_epochs.get(rid, 0) + 1
             self._readers[key] = self._readers.get(key, 0) + 1
 
     def release_reader(self, room_id: str, clip_id: str) -> None:
-        key = (sanitize_id(room_id, "room_id"), sanitize_id(clip_id, "clip_id"))
+        rid = sanitize_id(room_id, "room_id")
+        cid = sanitize_id(clip_id, "clip_id")
+        key = (rid, cid)
+        should_clear = False
+        epoch = 0
         with self._lock:
             count = self._readers.get(key, 0)
             if count <= 1:
                 self._readers.pop(key, None)
             else:
                 self._readers[key] = count - 1
+            self._reader_cond.notify_all()
+            if rid in self._pending_clear_rooms and not self._room_has_readers_locked(rid):
+                self._pending_clear_rooms.discard(rid)
+                epoch = self._room_epochs.get(rid, 0)
+                should_clear = True
+        if should_clear:
+            with self._lock:
+                if (
+                    self._room_has_readers_locked(rid)
+                    or self._room_epochs.get(rid, 0) != epoch
+                ):
+                    should_clear = False
+            if should_clear:
+                _, errors = _rmtree_retry(self._room_dir(rid), delays=())
+                with self._lock:
+                    if not errors and not self._room_has_readers_locked(rid):
+                        for k in [k for k in self._clip_locks if k[0] == rid]:
+                            self._clip_locks.pop(k, None)
+
+    def wait_no_readers(self, room_id: str, timeout: float = 2.0) -> bool:
+        rid = sanitize_id(room_id, "room_id")
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._lock:
+            while self._room_has_readers_locked(rid):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._reader_cond.wait(timeout=remaining)
+            return True
 
     def _is_reading(self, room_id: str, clip_id: str) -> bool:
         with self._lock:
@@ -261,28 +314,41 @@ class ReviewRoomCache:
                 "last_accessed": float(meta.get("last_accessed") or 0),
             }
 
+    def _get_ready_path_locked(self, rid: str, cid: str) -> Path | None:
+        meta = self._load_meta(rid, cid)
+        if not meta or not meta.get("complete"):
+            return None
+        ext = media_ext(meta.get("name", ""))
+        final_path, _ = self._media_paths(rid, cid, ext)
+        size = int(meta.get("size") or 0)
+        try:
+            if not final_path.is_file() or final_path.stat().st_size != size:
+                return None
+        except OSError:
+            return None
+        now = time.time()
+        if now - float(meta.get("last_accessed") or 0) >= 5.0:
+            meta["last_accessed"] = now
+            try:
+                _write_json_atomic(self._meta_path(rid, cid), meta)
+            except OSError:
+                pass
+        return final_path
+
     def get_ready_path(self, room_id: str, clip_id: str) -> Path | None:
         rid = sanitize_id(room_id, "room_id")
         cid = sanitize_id(clip_id, "clip_id")
         with self._clip_lock(rid, cid):
-            meta = self._load_meta(rid, cid)
-            if not meta or not meta.get("complete"):
+            return self._get_ready_path_locked(rid, cid)
+
+    def acquire_ready_path(self, room_id: str, clip_id: str) -> Path | None:
+        rid = sanitize_id(room_id, "room_id")
+        cid = sanitize_id(clip_id, "clip_id")
+        with self._clip_lock(rid, cid):
+            final_path = self._get_ready_path_locked(rid, cid)
+            if final_path is None:
                 return None
-            ext = media_ext(meta.get("name", ""))
-            final_path, _ = self._media_paths(rid, cid, ext)
-            size = int(meta.get("size") or 0)
-            try:
-                if not final_path.is_file() or final_path.stat().st_size != size:
-                    return None
-            except OSError:
-                return None
-            now = time.time()
-            if now - float(meta.get("last_accessed") or 0) >= 5.0:
-                meta["last_accessed"] = now
-                try:
-                    _write_json_atomic(self._meta_path(rid, cid), meta)
-                except OSError:
-                    pass
+            self.acquire_reader(rid, cid)
             return final_path
 
     def write_chunk(
@@ -316,6 +382,10 @@ class ReviewRoomCache:
         final_path, part_path = self._media_paths(rid, cid, ext)
         meta_path = self._meta_path(rid, cid)
 
+        with self._lock:
+            self._pending_clear_rooms.discard(rid)
+            self._room_epochs[rid] = self._room_epochs.get(rid, 0) + 1
+
         with self._clip_lock(rid, cid):
             meta = self._load_meta(rid, cid)
             if (
@@ -334,6 +404,11 @@ class ReviewRoomCache:
                 self.evict_for(need_extra, protect={(rid, cid), (rid, active_clip_id)} if active_clip_id else {(rid, cid)})
 
             if not meta or int(meta.get("size") or 0) != size or int(meta.get("chunk_size") or 0) != chunk_size:
+                if self._is_reading(rid, cid):
+                    raise PermissionError("片段正在读取中，暂无法覆写")
+                if not _unlink_retry(final_path, delays=self._retry_delays):
+                    raise PermissionError(f"旧缓存文件被占用，无法覆写：{final_path.name}")
+                _unlink_retry(part_path, delays=self._retry_delays)
                 meta = {
                     "room_id": rid,
                     "clip_id": cid,
@@ -346,11 +421,9 @@ class ReviewRoomCache:
                     "created_at": time.time(),
                     "last_accessed": time.time(),
                 }
-                _unlink_retry(part_path, delays=self._retry_delays)
-                _unlink_retry(final_path, delays=self._retry_delays)
 
             mode = "r+b" if part_path.exists() else "w+b"
-            with open(part_path, mode) as fp:
+            with retry_fs_op(open, part_path, mode, delays=self._retry_delays) as fp:
                 fp.seek(start)
                 fp.write(data)
                 fp.flush()
@@ -374,11 +447,11 @@ class ReviewRoomCache:
     def remove_clip(self, room_id: str, clip_id: str) -> tuple[bool, int]:
         rid = sanitize_id(room_id, "room_id")
         cid = sanitize_id(clip_id, "clip_id")
-        if self._is_reading(rid, cid):
-            return False, 0
         freed = 0
         ok = True
         with self._clip_lock(rid, cid):
+            if self._is_reading(rid, cid):
+                return False, 0
             meta = self._load_meta(rid, cid)
             exts = {media_ext(meta.get("name", ""))} if meta else set()
             exts.update(ALLOWED_MEDIA_EXTS)
@@ -460,11 +533,23 @@ class ReviewRoomCache:
                 freed_total += freed
         return freed_total
 
-    def clear_room(self, room_id: str) -> dict:
+    def clear_room(self, room_id: str, *, wait_readers_timeout: float = 0.0) -> dict:
         rid = sanitize_id(room_id, "room_id")
-        rdir = self._room_dir(rid)
-        freed, errors = _rmtree_retry(rdir, delays=self._retry_delays)
+        if wait_readers_timeout > 0:
+            self.wait_no_readers(rid, timeout=wait_readers_timeout)
         with self._lock:
+            still_reading = self._room_has_readers_locked(rid)
+            if still_reading:
+                self._pending_clear_rooms.add(rid)
+        delays = () if (still_reading and wait_readers_timeout > 0) else self._retry_delays
+        rdir = self._room_dir(rid)
+        freed, errors = _rmtree_retry(rdir, delays=delays)
+        with self._lock:
+            now_reading = self._room_has_readers_locked(rid)
+            if now_reading or (errors and not still_reading):
+                self._pending_clear_rooms.add(rid)
+            elif not errors:
+                self._pending_clear_rooms.discard(rid)
             for key in [k for k in self._clip_locks if k[0] == rid]:
                 if not self._readers.get(key):
                     self._clip_locks.pop(key, None)
@@ -485,15 +570,21 @@ class ReviewRoomCache:
             if entry.name in active:
                 continue
             if entry.is_dir():
-                if not force:
+                with self._lock:
+                    busy = self._room_has_readers_locked(entry.name)
+                if not force and busy:
                     with self._lock:
-                        busy = any(r == entry.name and c > 0 for (r, _), c in self._readers.items())
-                    if busy:
-                        continue
+                        self._pending_clear_rooms.add(entry.name)
+                    continue
                 freed, errs = _rmtree_retry(entry, delays=self._retry_delays)
                 freed_total += freed
                 if not errs:
                     removed_rooms.append(entry.name)
+                    with self._lock:
+                        self._pending_clear_rooms.discard(entry.name)
+                elif busy:
+                    with self._lock:
+                        self._pending_clear_rooms.add(entry.name)
                 errors.extend(errs)
             elif entry.is_file():
                 try:

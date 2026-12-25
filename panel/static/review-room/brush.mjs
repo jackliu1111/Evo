@@ -145,8 +145,17 @@ export function mountBrush({player, localClip, memberId, send, onEnable, onActiv
     const canToggle = toggleReady();
     if (!available && drawing) end(false);
     toggle.disabled = !canToggle;
-    undo.disabled = !available || !strokes.some(stroke => stroke.memberId === memberId());
-    clear.disabled = !available || strokes.length === 0;
+    const hasOwnStroke = strokes.some(stroke => stroke.memberId === memberId());
+    const hasAnyStroke = strokes.length > 0;
+    const showActions = available && (enabled || hasAnyStroke);
+    if (undo) {
+      undo.hidden = !showActions;
+      undo.disabled = !available || !hasOwnStroke;
+    }
+    if (clear) {
+      clear.hidden = !showActions;
+      clear.disabled = !available || !hasAnyStroke;
+    }
     toggle.setAttribute("aria-pressed", String(enabled && canToggle));
     canvas.dataset.active = String(enabled && available);
     onActiveChange?.(enabled && available);

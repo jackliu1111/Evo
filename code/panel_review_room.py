@@ -10,15 +10,18 @@ from __future__ import annotations
 
 from collections import deque
 import json
-import mimetypes
 import os
+import re
 import secrets
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
-from flask import Blueprint, current_app, jsonify, render_template, request, send_file
+from flask import Blueprint, Response, current_app, jsonify, render_template, request, send_file
 
 import app_settings
 import evo_usage
@@ -33,9 +36,16 @@ from review_room_cache import (
     sanitize_id,
 )
 from review_room_client import ReviewRoomService, normalize_server_url
+from review_room_ws import ReviewRoomWsBridge
 
 PRIVATE_BUILD_TAG = "review-m3"
 PRIVATE_DISABLE_OFFICIAL_UPDATES = True
+
+MEDIA_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+}
 
 SETTING_SERVER = "review_room_server"
 SETTING_CACHE_LIMIT_GB = "review_room_cache_limit_gb"
@@ -48,9 +58,11 @@ bp = Blueprint("review_room", __name__)
 
 _service_lock = threading.Lock()
 _service: ReviewRoomService | None = None
+_ws_bridge: ReviewRoomWsBridge | None = None
 _autocut: AutoCutController | None = None
 _hook_registered = False
 _range_latencies_ms: deque[float] = deque(maxlen=200)
+_REMOTE_PATH_RE = re.compile(r"^/api/(config|rooms(/[A-Za-z0-9_-]{1,64}/(join|leave))?)$")
 
 
 def cache_root_dir() -> Path:
@@ -107,6 +119,14 @@ def get_service() -> ReviewRoomService:
             if _service.cache.limit_bytes != limit:
                 _service.cache.set_limit_bytes(limit)
         return _service
+
+
+def get_ws_bridge() -> ReviewRoomWsBridge:
+    global _ws_bridge
+    with _service_lock:
+        if _ws_bridge is None:
+            _ws_bridge = ReviewRoomWsBridge()
+        return _ws_bridge
 
 
 def get_autocut() -> AutoCutController:
@@ -454,6 +474,76 @@ def api_config():
     )
 
 
+@bp.post("/review-room/api/remote")
+def api_remote():
+    raw_server = str(request.form.get("server_url") or "").strip()
+    path = str(request.form.get("path") or "").strip()
+    method = str(request.form.get("method") or "GET").strip().upper()
+    raw_body = request.form.get("body")
+    auth_token = str(request.form.get("auth_token") or "").strip()
+
+    try:
+        server_url = normalize_server_url(raw_server)
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    if not server_url:
+        return jsonify(ok=False, error="缺少复盘房服务地址"), 400
+    if not _REMOTE_PATH_RE.fullmatch(path):
+        return jsonify(ok=False, error="不支持的远端接口路径"), 400
+    if path == "/api/config" and method != "GET":
+        return jsonify(ok=False, error="/api/config 仅支持 GET"), 400
+    if path.startswith("/api/rooms") and method != "POST":
+        return jsonify(ok=False, error="房间接口仅支持 POST"), 400
+
+    parsed = urlparse(server_url)
+    target_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}{path}"
+    headers = {"Accept": "application/json"}
+    data = None
+    if raw_body is not None and raw_body != "":
+        data = raw_body.encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif method == "POST":
+        data = b""
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+
+    req = urllib.request.Request(target_url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            payload = resp.read()
+            if resp.status == 204 or not payload:
+                return "", 204
+            ctype = resp.headers.get("Content-Type") or "application/json"
+            return Response(payload, status=resp.status, content_type=ctype)
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = exc.read()
+        except OSError:
+            payload = b""
+        if payload:
+            ctype = (exc.headers.get("Content-Type") if exc.headers else None) or "application/json"
+            return Response(payload, status=exc.code, content_type=ctype)
+        return jsonify(ok=False, error=f"请求失败 ({exc.code})"), exc.code
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return jsonify(ok=False, error=f"无法连接复盘房服务端：{exc}"), 502
+
+
+@bp.post("/review-room/api/ws-ticket")
+def api_ws_ticket():
+    raw_server = str(request.form.get("server_url") or "").strip()
+    raw_room = str(request.form.get("room") or "").strip()
+    try:
+        server_url = normalize_server_url(raw_server)
+        if not server_url:
+            raise ValueError("缺少复盘房服务地址")
+        room = sanitize_id(raw_room, "room_id")
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    bridge = get_ws_bridge()
+    ticket = bridge.issue_ticket(server_url, room)
+    return jsonify(ok=True, ws_url=f"ws://127.0.0.1:{bridge.port}/?ticket={ticket}")
+
+
 @bp.post("/review-room/api/session")
 def api_session():
     try:
@@ -580,13 +670,15 @@ def media(room_id: str, clip_id: str):
         return jsonify(ok=False, error=str(exc)), 400
     svc = get_service()
     started = time.perf_counter()
-    path, is_cached = svc.resolve_media_path(rid, cid)
-    if path is None or not path.is_file():
+    path, is_cached = svc.resolve_media_and_acquire(rid, cid)
+    if path is None:
         return jsonify(ok=False, error="片段尚未缓存完成"), 404
-    mime = mimetypes.guess_type(path.name)[0] or "video/mp4"
-    if is_cached:
-        svc.cache.acquire_reader(rid, cid)
     try:
+        if not path.is_file():
+            if is_cached:
+                svc.cache.release_reader(rid, cid)
+            return jsonify(ok=False, error="片段尚未缓存完成"), 404
+        mime = MEDIA_MIME_TYPES.get(path.suffix.lower(), "video/mp4")
         resp = send_file(path, mimetype=mime, conditional=True, max_age=0)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         _range_latencies_ms.append(elapsed_ms)

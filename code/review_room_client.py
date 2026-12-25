@@ -309,6 +309,7 @@ class ReviewRoomService:
         self._cancel = threading.Event()
         self._local_files: dict[str, Path] = {}
         self._clips_by_id: dict[str, dict] = {}
+        self._pending_local_clips: dict[str, float] = {}
         self._active_clip: str = ""
         self._upload_jobs: dict[str, dict] = {}
         self._download_state: dict[str, dict] = {}
@@ -358,6 +359,7 @@ class ReviewRoomService:
                 self._cancel = threading.Event()
                 self._local_files.clear()
                 self._clips_by_id.clear()
+                self._pending_local_clips.clear()
                 self._active_clip = ""
                 self._upload_jobs.clear()
                 self._download_state.clear()
@@ -377,7 +379,7 @@ class ReviewRoomService:
             }
         if old_room:
             self._wait_inflight(timeout=4.0)
-            self.cache.clear_room(old_room)
+            self.cache.clear_room(old_room, wait_readers_timeout=1.5)
         self.cache.prune_orphans(active_room_ids=(room_id,))
         self._note("info", f"已绑定房间 {room_id}（{server_url}）")
         return self.state_view()
@@ -400,6 +402,7 @@ class ReviewRoomService:
             self._session = None
             self._local_files.clear()
             self._clips_by_id.clear()
+            self._pending_local_clips.clear()
             self._active_clip = ""
             self._upload_jobs.clear()
             self._download_state.clear()
@@ -410,7 +413,7 @@ class ReviewRoomService:
         self._wait_inflight(timeout=8.0)
         cleared = {"room_id": target_room, "freed_bytes": 0, "errors": []}
         if target_room:
-            cleared = self.cache.clear_room(target_room)
+            cleared = self.cache.clear_room(target_room, wait_readers_timeout=2.0)
             self._note("info", f"已离开房间 {target_room}，释放缓存 {cleared['freed_bytes']} B")
         with self._lock:
             self._cancel = threading.Event()
@@ -541,6 +544,7 @@ class ReviewRoomService:
                     return {"clip": clip, "skipped": True}
                 self._local_files[clip_id] = fpath
                 self._clips_by_id[clip_id] = clip
+                self._pending_local_clips[clip_id] = time.monotonic()
                 self._upload_jobs[job_id] = {
                     "id": job_id,
                     "clip_id": clip_id,
@@ -576,23 +580,32 @@ class ReviewRoomService:
             known_ids: set[str] = set()
             clip_map: dict[str, dict] = {}
             clip_gens: dict[str, int] = {}
+            now_mono = time.monotonic()
             for c in clips:
                 cid = str(c.get("id") or "")
                 if not cid:
                     continue
                 known_ids.add(cid)
+                self._pending_local_clips.pop(cid, None)
                 clip_map[cid] = c
                 clip_gens[cid] = int(c.get("cloudGen") or 0)
-            # 清理房间中已被删除的片段缓存
+            # 清理房间中已被删除的片段缓存（刚登记但尚未出现在旧快照里的本地片段保留 15s 宽限期）
             for old_id in list(self._clips_by_id.keys()):
                 if old_id not in known_ids:
+                    pending_ts = self._pending_local_clips.get(old_id)
+                    if pending_ts is not None and (now_mono - pending_ts) < 15.0:
+                        old_clip = self._clips_by_id[old_id]
+                        clip_map[old_id] = old_clip
+                        clip_gens[old_id] = int(old_clip.get("cloudGen") or 0)
+                        continue
+                    self._pending_local_clips.pop(old_id, None)
                     self._local_files.pop(old_id, None)
                     self._download_state.pop(old_id, None)
                     self.cache.remove_clip(room_id, old_id)
             # 清理已删除片段或旧 cloudGen 的已上传分片记录，允许新代次重新上传
             for key in list(self._uploaded_chunks.keys()):
                 k_cid, k_gen = key
-                if k_cid not in known_ids or clip_gens.get(k_cid) != k_gen:
+                if k_cid not in clip_map or clip_gens.get(k_cid) != k_gen:
                     self._uploaded_chunks.pop(key, None)
             self._clips_by_id = clip_map
 
@@ -857,6 +870,20 @@ class ReviewRoomService:
                     return local, False
         cached = self.cache.get_ready_path(rid, cid)
         if cached and cached.is_file():
+            return cached, True
+        return None, False
+
+    def resolve_media_and_acquire(self, room_id: str, clip_id: str) -> tuple[Path | None, bool]:
+        """返回 (文件路径, 是否来自缓存目录)；若来自缓存目录则原子递增读计数。"""
+        rid = sanitize_id(room_id, "room_id")
+        cid = sanitize_id(clip_id, "clip_id")
+        with self._lock:
+            if self._session and self._session["room"] == rid:
+                local = self._local_files.get(cid)
+                if local and local.is_file():
+                    return local, False
+        cached = self.cache.acquire_ready_path(rid, cid)
+        if cached is not None:
             return cached, True
         return None, False
 

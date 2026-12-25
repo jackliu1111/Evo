@@ -295,35 +295,126 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _probe_ffmpeg_caps(ffmpeg_bin: str) -> tuple[set[str], set[str]]:
+    """Return available encoder names and filter names reported by FFmpeg."""
+    import re
+
+    encoders: set[str] = set()
+    filters: set[str] = set()
+    enc_proc = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", "-encoders"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    if enc_proc.returncode == 0:
+        for line in enc_proc.stdout.splitlines():
+            m = re.match(r"^\s*[VAS\.][F\.][S\.][X\.][B\.][D\.]\s+([A-Za-z0-9_]+)\b", line)
+            if m:
+                encoders.add(m.group(1))
+    flt_proc = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", "-filters"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    if flt_proc.returncode == 0:
+        for line in flt_proc.stdout.splitlines():
+            m = re.match(r"^\s*[TSC\.]{2,4}\s+([A-Za-z0-9_]+)\b", line)
+            if m:
+                filters.add(m.group(1))
+    return encoders, filters
+
+
+def _video_encoder_args(encoder: str, target_kbps: int) -> list[str]:
+    if encoder == "libx264":
+        return [
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p",
+            "-b:v", f"{target_kbps}k",
+            "-minrate", f"{int(target_kbps * 0.85)}k",
+            "-maxrate", f"{int(target_kbps * 1.25)}k",
+            "-bufsize", f"{target_kbps}k",
+        ]
+    if encoder in ("h264_nvenc", "h264_qsv", "h264_amf"):
+        return [
+            "-c:v", encoder,
+            "-pix_fmt", "yuv420p",
+            "-b:v", f"{target_kbps}k",
+            "-maxrate", f"{int(target_kbps * 1.25)}k",
+            "-bufsize", f"{target_kbps}k",
+        ]
+    if encoder == "libopenh264":
+        return [
+            "-c:v", "libopenh264",
+            "-pix_fmt", "yuv420p",
+            "-b:v", f"{target_kbps}k",
+            "-maxrate", f"{int(target_kbps * 1.25)}k",
+        ]
+    return ["-c:v", encoder, "-pix_fmt", "yuv420p", "-b:v", f"{target_kbps}k"]
+
+
 def generate_synthetic_mp4(ffmpeg_bin: str, out_path: Path, duration_seconds: int) -> dict:
-    """Generate a real multi-chunk (>4 MiB) H.264 + AAC MP4 with synthetic video/audio."""
+    """Generate a real multi-chunk (>4 MiB) H.264 (+ AAC when available) MP4."""
     dur = max(2, int(duration_seconds))
     # Aim for >= 5.5 MiB so the MP4 spans at least 2 chunks of 4 MiB on the server.
     target_kbps = max(6000, int((6 * 1024 * 1024 * 8) / dur / 1000))
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-hide_banner",
-        "-loglevel", "error",
-        "-f", "lavfi",
-        "-i", f"testsrc2=size=1280x720:rate=30:duration={dur},noise=alls=22:allf=t",
-        "-f", "lavfi",
-        "-i", f"sine=frequency=440:sample_rate=48000:duration={dur}",
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-pix_fmt", "yuv420p",
-        "-b:v", f"{target_kbps}k",
-        "-minrate", f"{int(target_kbps * 0.85)}k",
-        "-maxrate", f"{int(target_kbps * 1.25)}k",
-        "-bufsize", f"{target_kbps}k",
-        "-c:a", "aac",
-        "-b:a", "128k",
-        "-movflags", "+faststart",
-        str(out_path),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-    if proc.returncode != 0 or not out_path.is_file():
-        raise RuntimeError(f"ffmpeg failed generating synthetic MP4: {proc.stderr.strip()}")
+    encoders, filters = _probe_ffmpeg_caps(ffmpeg_bin)
+
+    if "testsrc2" in filters and "noise" in filters:
+        v_input_args = [
+            "-f", "lavfi",
+            "-i", f"testsrc2=size=1280x720:rate=30:duration={dur},noise=alls=22:allf=t",
+        ]
+    elif "life" in filters:
+        v_input_args = [
+            "-f", "lavfi", "-t", str(dur),
+            "-i", "life=size=1280x720:rate=30:ratio=0.5,format=yuv420p",
+        ]
+    else:
+        v_src_name = "testsrc2" if "testsrc2" in filters else ("testsrc" if "testsrc" in filters else "color=c=blue")
+        v_input_args = ["-f", "lavfi", "-i", f"{v_src_name}=size=1280x720:rate=30:duration={dur}"]
+
+    audio_inputs: list[str] = []
+    audio_codec: list[str] = ["-an"]
+    if not encoders or "aac" in encoders:
+        if not filters or "sine" in filters:
+            audio_inputs = ["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={dur}"]
+            audio_codec = ["-c:a", "aac", "-b:a", "128k"]
+        elif "aevalsrc" in filters:
+            audio_inputs = ["-f", "lavfi", "-i", f"aevalsrc=0.1*sin(2*PI*440*t):s=48000:d={dur}"]
+            audio_codec = ["-c:a", "aac", "-b:a", "128k"]
+        elif "anullsrc" in filters:
+            audio_inputs = ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-t", str(dur)]
+            audio_codec = ["-c:a", "aac", "-b:a", "128k"]
+
+    preferred_encoders = ("libx264", "h264_nvenc", "h264_qsv", "h264_amf", "libopenh264")
+    candidates = [e for e in preferred_encoders if e in encoders] if encoders else ["libx264"]
+    if not candidates:
+        raise RuntimeError(
+            "ffmpeg lacks a supported H.264 encoder "
+            f"(checked {', '.join(preferred_encoders)})"
+        )
+
+    last_err = ""
+    for encoder in candidates:
+        out_path.unlink(missing_ok=True)
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            *v_input_args,
+            *audio_inputs,
+            *_video_encoder_args(encoder, target_kbps),
+            *audio_codec,
+            "-movflags", "+faststart",
+            str(out_path),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            break
+        last_err = proc.stderr.strip() or f"exit {proc.returncode} ({encoder})"
+    else:
+        raise RuntimeError(f"ffmpeg failed generating synthetic MP4: {last_err}")
+
     meta = probe_video_metadata(out_path, ffmpeg_path=ffmpeg_bin)
     chunks = (meta["size"] + FINGERPRINT_CHUNK_BYTES - 1) // FINGERPRINT_CHUNK_BYTES
     return {

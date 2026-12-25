@@ -7,107 +7,125 @@
      data-build-tag="{{ private_build_tag }}"
      data-server-url="{{ server_url }}"
      data-nickname="{{ nickname }}">
-  <section class="card">
-    <div class="rr-topbar">
+
+  <section class="card rr-head-card">
+    <div class="rr-head-row">
       <div class="rr-title-group">
         <h2>多人复盘房</h2>
-        <span class="rr-badge num">私房分支 {{ private_build_tag }} · 中转直连 · 无 OPFS</span>
       </div>
-      <div class="rr-cache-bar">
-        <span id="rrCacheText">录像盘缓存：统计中…</span>
-        <button type="button" class="btn" id="rrExportMetricsBtn">导出流畅度诊断</button>
-        <button type="button" class="btn" id="rrClearCacheBtn">清理缓存</button>
-      </div>
-    </div>
-  </section>
-
-  <div class="rr-notice" id="rrNotice" hidden role="status"></div>
-
-  <section class="card" id="rrEntrySection">
-    <div class="rr-entry-grid">
-      <form class="rr-form" id="rrConfigForm">
-        <h3>服务配置与缓存</h3>
-        <label class="rr-field">
-          <span>复盘房服务端地址（支持 https:// 或本机 http://127.0.0.1）</span>
-          <input type="text" id="rrServerUrl" value="{{ server_url }}" placeholder="例如：https://review.example.com" autocomplete="off">
-        </label>
-        <label class="rr-field">
-          <span>你的昵称</span>
-          <input type="text" id="rrNickname" value="{{ nickname }}" placeholder="输入队内昵称" maxlength="32" autocomplete="off">
-        </label>
-        <label class="rr-field">
-          <span>录像盘缓存上限（GB，超出自动 LRU 淘汰）</span>
-          <input type="number" id="rrCacheLimit" value="{{ cache_limit_gb }}" min="0.5" max="64" step="0.5">
-        </label>
-        <div class="rr-actions">
-          <button type="submit" class="btn">保存配置</button>
-          <span class="note" id="rrCacheRootNote"></span>
-        </div>
-      </form>
-
-      <div class="rr-form">
-        <h3>创建或加入复盘房</h3>
-        <label class="rr-field">
-          <span>粘贴邀请信息（自动拆分链接、房间号和口令，兼容 /review/ 与单行粘贴）</span>
-          <input type="text" id="rrInviteInput" placeholder="粘贴整条邀请链接与房间口令" autocomplete="off">
-        </label>
-        <label class="rr-field">
-          <span>房间口令（加入时必填）</span>
-          <input type="text" id="rrJoinPass" placeholder="8 位房间口令" maxlength="16" autocomplete="off">
-        </label>
-        <label class="rr-field" id="rrCreateKeyWrap" hidden>
-          <span>建房密钥（仅创建房间需要）</span>
-          <input type="password" id="rrCreateKey" placeholder="输入服务端建房密钥" autocomplete="off">
-        </label>
-        <div class="rr-actions">
-          <button type="button" class="btn btn-primary" id="rrJoinBtn">加入房间</button>
-          <button type="button" class="btn" id="rrCreateBtn">创建房间</button>
-        </div>
-        <p class="note">默认关闭 P2P，所有上传与下载由 Evo 后台线程直连中转并落在录像盘，不占用 C 盘浏览器缓存。</p>
+      <div class="rr-head-side">
+        <span class="rr-cache-text num" id="rrCacheText">缓存统计中…</span>
+        <button type="button" class="btn rr-settings-btn" id="rrOpenSettingsBtn" aria-haspopup="dialog">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h9"></path><path d="M17 7h3"></path><path d="M4 17h3"></path><path d="M11 17h9"></path><circle cx="15" cy="7" r="2"></circle><circle cx="9" cy="17" r="2"></circle></svg>
+          <span>设置</span>
+        </button>
       </div>
     </div>
   </section>
 
-  <section class="card" id="rrRoomSection" hidden>
+  <div class="rr-notice" id="rrNotice" hidden role="status" aria-live="polite"></div>
+
+  <section class="rr-entry-shell" id="rrEntrySection" aria-label="进入复盘房">
+    <div class="card rr-entry-card">
+      <div class="seg rr-entry-tabs" role="group" aria-label="进房方式">
+        <button type="button" class="rr-seg-btn" id="rrTabJoin" data-entry-tab="join" aria-pressed="true">加入房间</button>
+        <button type="button" class="rr-seg-btn" id="rrTabCreate" data-entry-tab="create" aria-pressed="false">创建房间</button>
+      </div>
+
+      <div class="rr-entry-form">
+        <label class="rr-field" for="rrNickname">
+          <span>昵称</span>
+          <input type="text" id="rrNickname" value="{{ nickname }}" placeholder="输入队内昵称" maxlength="32" autocomplete="nickname">
+        </label>
+
+        <div class="rr-entry-fields" id="rrJoinFields">
+          <label class="rr-field" for="rrInviteInput">
+            <span>邀请链接或房间号</span>
+            <input type="text" id="rrInviteInput" placeholder="粘贴队友发来的邀请信息" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="rr-field" for="rrJoinPass">
+            <span>房间口令</span>
+            <input type="text" id="rrJoinPass" placeholder="输入房间口令" maxlength="16" spellcheck="false" autocomplete="off">
+          </label>
+          <button type="button" class="btn btn-primary rr-submit-btn" id="rrJoinBtn">加入房间</button>
+        </div>
+
+        <div class="rr-entry-fields" id="rrCreateFields" hidden>
+          <label class="rr-field" id="rrCreateKeyWrap" hidden for="rrCreateKey">
+            <span>建房密钥</span>
+            <input type="password" id="rrCreateKey" placeholder="输入建房密钥" autocomplete="off">
+          </label>
+          <button type="button" class="btn btn-primary rr-submit-btn" id="rrCreateBtn">创建房间</button>
+        </div>
+      </div>
+
+      <div class="rr-entry-foot">
+        <span class="rr-server-summary{{ ' is-missing' if not server_url }}" id="rrServerSummary">{{ server_url if server_url else '未配置服务端' }}</span>
+        <button type="button" class="btn-text rr-settings-link" data-open-settings>服务与缓存设置</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card rr-room-card" id="rrRoomSection" hidden aria-label="复盘房工作区">
     <div class="rr-room-head">
-      <div>
-        <strong id="rrRoomLabel">房间</strong>
-        <span class="note" id="rrConnStatus">未连接</span>
+      <div class="rr-room-identity">
+        <strong class="rr-room-label num" id="rrRoomLabel">房间</strong>
+        <span class="rr-conn-pill">
+          <span class="rr-conn-dot" id="rrConnDot" aria-hidden="true"></span>
+          <span class="rr-conn-status" id="rrConnStatus">未连接</span>
+        </span>
       </div>
-      <div class="rr-members" id="rrMembers"></div>
-      <div class="rr-actions">
-        <button type="button" class="btn" id="rrCopyInviteBtn">复制邀请信息</button>
-        <button type="button" class="btn" id="rrAutoCutPickBtn">手动剪一段录像</button>
-        <button type="button" class="btn btn-primary" id="rrPickUploadBtn">上传本地视频</button>
-        <button type="button" class="btn btn-danger" id="rrLeaveBtn">离开并清缓存</button>
+      <div class="rr-members" id="rrMembers" aria-label="房间成员"></div>
+      <div class="rr-room-actions">
+        <button type="button" class="btn" id="rrCopyInviteBtn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M19 8v6"></path><path d="M16 11h6"></path></svg>
+          <span>邀请</span>
+        </button>
+        <button type="button" class="btn btn-primary" id="rrPickUploadBtn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="M17 8l-5-5-5 5"></path><path d="M12 3v12"></path></svg>
+          <span>上传录像</span>
+        </button>
+        <button type="button" class="btn rr-icon-btn" id="rrToggleSidebarBtn" aria-expanded="true" aria-controls="rrSidebar" aria-label="收起或展开侧栏" title="收起或展开侧栏">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M15 4v16"></path></svg>
+        </button>
+        <button type="button" class="btn btn-danger" id="rrLeaveBtn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><path d="M16 17l5-5-5-5"></path><path d="M21 12H9"></path></svg>
+          <span>离开</span>
+        </button>
       </div>
     </div>
 
-    <div class="rr-policy-bar">
-      <label class="rr-check">
-        <input type="checkbox" id="rrAutoCutToggle" {% if autocut_enabled %}checked{% endif %}>
-        <span>Evo 录屏完结自动剪辑并上传</span>
-      </label>
-      <label class="rr-check">
-        <span>导出音轨</span>
-        <select id="rrAutoCutExportMode" aria-label="自动剪辑导出音轨">
-          <option value="mix" {% if autocut_export_mode != 'game' %}selected{% endif %}>混音（含队友语音）</option>
-          <option value="game" {% if autocut_export_mode == 'game' %}selected{% endif %}>仅游戏声</option>
-        </select>
-      </label>
-      <label class="rr-check">
-        <input type="checkbox" id="rrBgUnloadToggle" {% if bg_unload_enabled %}checked{% endif %}>
-        <span>切回游戏自动卸载视频省内存</span>
-      </label>
-      <span class="note" id="rrPolicyHint">分析优先用纯游戏轨 · 后台轻量模式待命</span>
-    </div>
+    <div class="rr-workspace" id="rrWorkspace">
+      <div class="rr-main">
+        <div class="rr-clip-bar">
+          <div class="rr-clip-bar-info">
+            <span class="rr-active-group" id="rrActiveGroup" hidden></span>
+            <strong class="rr-active-title" id="rrActiveTitle">同步播放器</strong>
+            <span class="rr-active-meta" id="rrActiveMeta"></span>
+          </div>
+          <button type="button" class="btn-text rr-shortcuts-btn" id="rrShortcutsBtn" aria-haspopup="dialog" title="快捷键 (?)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"></rect><path d="M6 9h.01"></path><path d="M10 9h.01"></path><path d="M14 9h.01"></path><path d="M18 9h.01"></path><path d="M6 13h.01"></path><path d="M18 13h.01"></path><path d="M8 15h8"></path></svg>
+            <span>快捷键</span>
+          </button>
+        </div>
 
-    <div class="rr-workspace">
-      <div>
         <div class="rr-stage" id="rrStage">
           <div class="rr-empty-stage" id="rrEmptyStage">
-            <strong id="rrEmptyTitle">等待选择或缓存片段</strong>
-            <span id="rrEmptyHint">点击右上角「上传本地视频」，或等待队友上传片段。</span>
+            <div class="rr-empty-icon" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="M10 9l5 3-5 3V9Z"></path></svg>
+            </div>
+            <strong class="rr-empty-title" id="rrEmptyTitle">等待选择或上传片段</strong>
+            <span class="rr-empty-hint" id="rrEmptyHint">上传本地录像或邀请队友加入复盘</span>
+            <div class="rr-empty-actions" id="rrEmptyActions">
+              <button type="button" class="btn btn-primary" id="rrEmptyUploadBtn">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="M17 8l-5-5-5 5"></path><path d="M12 3v12"></path></svg>
+                <span>上传录像</span>
+              </button>
+              <button type="button" class="btn" id="rrEmptyInviteBtn">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M19 8v6"></path><path d="M16 11h6"></path></svg>
+                <span>邀请队友</span>
+              </button>
+            </div>
           </div>
           <video id="rrPlayer" playsinline preload="auto" hidden></video>
           <canvas id="brushCanvas" aria-hidden="true"></canvas>
@@ -115,54 +133,197 @@
         </div>
 
         <div class="rr-controls" id="rrControls">
-          <div class="rr-seek-row">
-            <button type="button" class="btn" id="rrPlayToggle">播放</button>
-            <button type="button" class="btn" id="rrForcePlayBtn" hidden>直接开播</button>
-            <input type="range" id="rrSeek" min="0" max="1000" value="0" step="1" aria-label="播放进度">
-            <span class="rr-time" id="rrTimeLabel">0:00 / 0:00</span>
+          <div class="rr-wait-bar">
+            <span class="rr-wait-text">有成员尚未就绪</span>
+            <button type="button" class="btn rr-force-btn" id="rrForcePlayBtn" hidden>直接开播</button>
           </div>
+
+          <div class="rr-seek-row">
+            <input type="range" class="rr-seek" id="rrSeek" min="0" max="1000" value="0" step="1" aria-label="播放进度">
+            <span class="rr-time num" id="rrTimeLabel">0:00 / 0:00</span>
+          </div>
+
           <div class="rr-tool-row">
-            <div class="rr-actions">
-              <button type="button" class="btn" id="rrStepBack">-1 帧</button>
-              <button type="button" class="btn" id="rrStepFwd">+1 帧</button>
-              <select id="rrRate" aria-label="播放倍速">
-                <option value="0.25">0.25x</option>
-                <option value="0.5">0.5x</option>
-                <option value="0.75">0.75x</option>
-                <option value="1" selected>1x</option>
-                <option value="1.5">1.5x</option>
-                <option value="2">2x</option>
-              </select>
-              <label class="note">音量 <input type="range" id="rrVolume" min="0" max="1" step="0.05" value="1" style="width:72px"></label>
+            <div class="rr-ctrl-group rr-transport" role="group" aria-label="播放控制">
+              <button type="button" class="btn rr-icon-btn" id="rrPrevClipBtn" aria-label="上一段" title="上一段">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 20L9 12l10-8v16Z"></path><path d="M5 19V5"></path></svg>
+              </button>
+              <button type="button" class="btn rr-icon-btn" id="rrStepBack" aria-label="上一帧" title="上一帧 (←)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"></path><path d="M7 6v12"></path></svg>
+              </button>
+              <button type="button" class="btn btn-primary rr-play-btn" id="rrPlayToggle" title="播放 / 暂停 (Space)">
+                <svg class="rr-icon-play" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l14 8-14 8V4Z"></path></svg>
+                <svg class="rr-icon-pause" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+                <span id="rrPlayToggleText">播放</span>
+              </button>
+              <button type="button" class="btn rr-icon-btn" id="rrStepFwd" aria-label="下一帧" title="下一帧 (→)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"></path><path d="M17 6v12"></path></svg>
+              </button>
+              <button type="button" class="btn rr-icon-btn" id="rrNextClipBtn" aria-label="下一段" title="下一段">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4l10 8-10 8V4Z"></path><path d="M19 5v14"></path></svg>
+              </button>
             </div>
-            <div class="rr-actions">
-              <button type="button" class="btn" id="brushToggle">画笔</button>
-              <button type="button" class="btn" id="brushUndo" hidden>撤销</button>
-              <button type="button" class="btn" id="brushClear" hidden>清空</button>
-              <button type="button" class="btn" id="laserToggle">激光笔</button>
+
+            <div class="rr-ctrl-group rr-annotate" role="group" aria-label="标注工具">
+              <button type="button" class="btn rr-tool-btn" id="brushToggle" aria-pressed="false" title="暂停帧画笔 (B)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path></svg>
+                <span>画笔</span>
+              </button>
+              <button type="button" class="btn rr-icon-btn" id="brushUndo" hidden aria-label="撤销上一笔" title="撤销上一笔">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"></path><path d="M20 20v-7a4 4 0 0 0-4-4H4"></path></svg>
+              </button>
+              <button type="button" class="btn rr-icon-btn" id="brushClear" hidden aria-label="清空画笔" title="清空画笔">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"></path><path d="M8 6V4h8v2"></path><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path></svg>
+              </button>
+              <button type="button" class="btn rr-tool-btn" id="laserToggle" aria-pressed="false" title="激光笔 (L)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v4"></path><path d="M12 18v4"></path><path d="M2 12h4"></path><path d="M18 12h4"></path></svg>
+                <span>激光笔</span>
+              </button>
+            </div>
+
+            <div class="rr-ctrl-group rr-options" role="group" aria-label="播放选项">
+              <select class="rr-rate-select num" id="rrRate" aria-label="播放倍速" title="同步倍速">
+                <option value="0.25">0.25×</option>
+                <option value="0.5">0.5×</option>
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+              </select>
+              <div class="rr-volume-group">
+                <button type="button" class="btn rr-icon-btn" id="rrMuteBtn" aria-pressed="false" aria-label="静音" title="静音 (M)">
+                  <svg class="rr-icon-vol" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5Z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>
+                  <svg class="rr-icon-muted" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5Z"></path><path d="M22 9l-6 6"></path><path d="M16 9l6 6"></path></svg>
+                </button>
+                <input type="range" class="rr-volume" id="rrVolume" min="0" max="1" step="0.05" value="1" aria-label="本地音量">
+              </div>
+              <button type="button" class="btn rr-icon-btn" id="rrTheaterBtn" aria-pressed="false" aria-label="影院模式" title="影院模式 (T)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"></rect><path d="M7 9h10"></path></svg>
+              </button>
+              <button type="button" class="btn rr-icon-btn" id="rrFullscreenBtn" aria-pressed="false" aria-label="全屏" title="全屏 (F)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M21 8V5a2 2 0 0 0-2-2h-3"></path><path d="M3 16v3a2 2 0 0 0 2 2h3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path></svg>
+              </button>
             </div>
           </div>
         </div>
       </div>
 
-      <aside class="rr-form">
-        <div class="rr-topbar">
-          <h3>复盘清单 <span class="num muted" id="rrClipCount">0</span></h3>
+      <aside class="rr-sidebar" id="rrSidebar" aria-label="复盘侧栏">
+        <div class="seg rr-side-tabs" role="group" aria-label="侧栏内容">
+          <button type="button" class="rr-seg-btn" id="rrSideTabClips" aria-pressed="true">
+            <span>复盘清单</span>
+            <span class="num rr-tab-count" id="rrClipCount">0</span>
+          </button>
+          <button type="button" class="rr-seg-btn" id="rrSideTabTools" aria-pressed="false">
+            <span>剪辑与日志</span>
+            <span class="rr-dot-badge" id="rrAutoCutBadge" hidden aria-hidden="true"></span>
+          </button>
         </div>
-        <ul class="rr-clips-list" id="rrClipList"></ul>
-        <h4>自动剪辑任务</h4>
-        <ul class="rr-autocut-list" id="rrAutoCutList"></ul>
-        <h4>本地传输日志</h4>
-        <ul class="rr-log-list" id="rrLogList"></ul>
+
+        <div class="rr-side-panel" id="rrSidePanelClips">
+          <div class="rr-clips-list" id="rrClipList"></div>
+        </div>
+
+        <div class="rr-side-panel" id="rrSidePanelTools" hidden>
+          <div class="rr-policy-box">
+            <label class="rr-check">
+              <input type="checkbox" id="rrAutoCutToggle" {% if autocut_enabled %}checked{% endif %}>
+              <span>录屏结束自动剪辑上传</span>
+            </label>
+            <label class="rr-policy-row" for="rrAutoCutExportMode">
+              <span>导出音轨</span>
+              <select id="rrAutoCutExportMode" aria-label="自动剪辑导出音轨">
+                <option value="mix" {% if autocut_export_mode != 'game' %}selected{% endif %}>混音</option>
+                <option value="game" {% if autocut_export_mode == 'game' %}selected{% endif %}>仅游戏声</option>
+              </select>
+            </label>
+            <label class="rr-check">
+              <input type="checkbox" id="rrBgUnloadToggle" {% if bg_unload_enabled %}checked{% endif %}>
+              <span>切回游戏省内存卸载</span>
+            </label>
+            <p class="note rr-policy-hint" id="rrPolicyHint">后台轻量模式待命</p>
+            <button type="button" class="btn rr-full-btn" id="rrAutoCutPickBtn">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><path d="M20 4L8.12 15.88"></path><path d="M14.47 14.48L20 20"></path><path d="M8.12 8.12L12 12"></path></svg>
+              <span>手动剪辑录像</span>
+            </button>
+          </div>
+
+          <div class="rr-side-section">
+            <h4 class="rr-side-subhead">剪辑任务</h4>
+            <ul class="rr-autocut-list" id="rrAutoCutList"></ul>
+          </div>
+
+          <div class="rr-side-section">
+            <h4 class="rr-side-subhead">传输日志</h4>
+            <ul class="rr-log-list" id="rrLogList"></ul>
+          </div>
+        </div>
       </aside>
     </div>
   </section>
 
-  <dialog class="dialog" id="clearDialog">
-    <p>确定清空当前片段上的全部画笔标注？</p>
-    <div class="rr-actions">
-      <button type="button" class="btn" data-close>取消</button>
-      <button type="button" class="btn btn-danger" id="confirmClear">清空</button>
+  <dialog class="dialog rr-dialog" id="rrSettingsDialog" aria-labelledby="rrSettingsTitle">
+    <div class="evo-dialog-body">
+      <div class="rr-dialog-head">
+        <h2 id="rrSettingsTitle" tabindex="-1">服务与缓存设置</h2>
+        <button type="button" class="rr-dialog-close" data-close aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18"></path><path d="M6 6l12 12"></path></svg>
+        </button>
+      </div>
+      <form id="rrConfigForm">
+        <label class="rr-field" for="rrServerUrl">
+          <span>服务端地址</span>
+          <input type="text" id="rrServerUrl" value="{{ server_url }}" placeholder="https://review.example.com" spellcheck="false" autocomplete="off">
+        </label>
+        <label class="rr-field" for="rrCacheLimit">
+          <span>录像盘缓存上限（GB）</span>
+          <input type="number" id="rrCacheLimit" value="{{ cache_limit_gb }}" min="0.25" max="64" step="0.25">
+        </label>
+        <p class="note rr-cache-path" id="rrCacheRootNote"></p>
+        <div class="rr-dialog-tools">
+          <button type="button" class="btn" id="rrClearCacheBtn">清理缓存</button>
+          <button type="button" class="btn" id="rrExportMetricsBtn">导出诊断</button>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn-text" data-close>关闭</button>
+          <button type="submit" class="btn btn-primary">保存配置</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog class="dialog rr-dialog" id="clearDialog" aria-labelledby="rrClearTitle">
+    <div class="evo-dialog-body">
+      <h2 id="rrClearTitle" tabindex="-1">清空画笔标注？</h2>
+      <p class="dialog-desc">当前画面上的所有笔迹都会被清空，无法恢复。</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn-text" data-close>取消</button>
+        <button type="button" class="btn btn-danger" id="confirmClear">清空全部</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="dialog rr-dialog" id="rrShortcutsDialog" aria-labelledby="rrShortcutsTitle">
+    <div class="evo-dialog-body">
+      <div class="rr-dialog-head">
+        <h2 id="rrShortcutsTitle" tabindex="-1">快捷键</h2>
+        <button type="button" class="rr-dialog-close" data-close aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18"></path><path d="M6 6l12 12"></path></svg>
+        </button>
+      </div>
+      <dl class="rr-shortcuts-grid">
+        <div class="rr-shortcut-row"><dt><kbd class="num">Space</kbd></dt><dd>播放 / 暂停</dd></div>
+        <div class="rr-shortcut-row"><dt><kbd class="num">←</kbd> / <kbd class="num">→</kbd></dt><dd>暂停时逐帧回退 / 前进</dd></div>
+        <div class="rr-shortcut-row"><dt><kbd class="num">B</kbd></dt><dd>切换画笔</dd></div>
+        <div class="rr-shortcut-row"><dt><kbd class="num">L</kbd></dt><dd>切换激光笔</dd></div>
+        <div class="rr-shortcut-row"><dt><kbd class="num">M</kbd></dt><dd>静音 / 取消静音</dd></div>
+        <div class="rr-shortcut-row"><dt><kbd class="num">T</kbd></dt><dd>切换影院模式</dd></div>
+        <div class="rr-shortcut-row"><dt><kbd class="num">F</kbd></dt><dd>切换全屏</dd></div>
+        <div class="rr-shortcut-row"><dt><kbd class="num">?</kbd></dt><dd>打开快捷键说明</dd></div>
+      </dl>
+      <div class="dialog-actions">
+        <button type="button" class="btn" data-close>关闭</button>
+      </div>
     </div>
   </dialog>
 </div>

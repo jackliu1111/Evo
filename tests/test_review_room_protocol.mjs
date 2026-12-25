@@ -314,6 +314,10 @@ test("review_room.html rate options match playback.go and include force-play con
   const optionValues = [...selectMatch[1].matchAll(/<option[^>]*value="([^"]+)"/g)].map(m => Number(m[1]));
   assert.deepEqual(optionValues, [...ALLOWED_PLAYBACK_RATES]);
   assert.match(html, /id="rrForcePlayBtn"/);
+  const cacheLimitMatch = html.match(/<input[^>]*id="rrCacheLimit"[^>]*>/);
+  assert.ok(cacheLimitMatch, "rrCacheLimit input must exist in review_room.html");
+  assert.match(cacheLimitMatch[0], /\bmin="0\.25"/);
+  assert.match(cacheLimitMatch[0], /\bstep="0\.25"/);
 });
 
 test("review-room-app.mjs background unload only on hidden page or game foreground (no blur trigger)", () => {
@@ -334,4 +338,22 @@ test("review-room-app.mjs uses playback_heartbeat, PJAX cleanup, and removes bro
   assert.match(src, /playback_heartbeat/);
   assert.doesNotMatch(src, /function\s+applyPlaybackState\b/);
   assert.doesNotMatch(src, /msg\.type\s*===\s*"playback"/);
+});
+
+test("review-room-app.mjs retains in-place clip reconciliation and polling signature guards", () => {
+  const src = fs.readFileSync(path.join(REPO_ROOT, "panel/static/review-room/review-room-app.mjs"), "utf8");
+  for (const sym of [
+    "lastClipListStructSig",
+    "clipListEntries",
+    "updateClipElement",
+    "lastMembersSig",
+    "lastAutoCutSig",
+    "lastLogsSig",
+  ]) {
+    assert.match(src, new RegExp(`\\b${sym}\\b`), `${sym} must be present for stable 1s polling`);
+  }
+  assert.match(
+    src,
+    /if\s*\(\s*structSig\s*===\s*lastClipListStructSig\s*&&\s*list\.childElementCount\s*>\s*0\s*\)/,
+  );
 });
